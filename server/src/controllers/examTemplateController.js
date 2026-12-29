@@ -14,10 +14,18 @@ const cellText = (cell) => {
     if (Array.isArray(v.richText)) return v.richText.map((r) => r.text).join('').trim()
     if ('result' in v) return String(v.result ?? '').trim()
     if ('text' in v) return String(v.text ?? '').trim()
+    if (v.hyperlink) return String(v.text || v.hyperlink).trim()
     return ''
   }
   return String(v).trim()
 }
+
+const normalizeHeader = (value) =>
+  cellText({ value })
+    .toLowerCase()
+    .replace(/\s*\([^)]*\)/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
 
 const styleHeader = (row) => {
   row.height = 24
@@ -139,32 +147,48 @@ export const uploadExamTemplate = async (req, res, next) => {
     const sheet = workbook.getWorksheet('Questions') || workbook.worksheets[0]
     if (!sheet) throw httpError(400, 'The workbook has no Questions sheet')
 
-    const headerRow = sheet.getRow(1)
     const headers = []
-    headerRow.eachCell((cell, colNumber) => {
-      headers[colNumber] = cellText(cell).toLowerCase().replace(/\s*\([^)]*\)/g, '').replace(/[\s_]+/g, ' ').trim()
+    sheet.getRow(1).eachCell((cell, colNumber) => {
+      if (colNumber > 0 && colNumber <= 16384) headers[colNumber] = normalizeHeader(cell.value)
     })
-    // headers is 1-indexed (headers[colNumber]), so findIndex already
-    // returns the actual spreadsheet column number.
-    const findCol = (...names) => headers.findIndex((h) => h && names.includes(h))
 
-    const questionCol = findCol('question', 'question text')
-    if (!questionCol) throw httpError(400, 'The Questions sheet needs a "Question" column')
+    const findCol = (...names) => {
+      const idx = headers.findIndex((h) => h && names.includes(h))
+      return idx > 0 ? idx : 0
+    }
 
-    const optionCols = ['option a', 'option b', 'option c', 'option d', 'option e', 'option f']
-      .map((name) => findCol(name))
+    let questionCol = findCol('question', 'question text', 'questions')
+    const optionNames = ['a', 'b', 'c', 'd', 'e', 'f']
+    let optionCols = optionNames.map((letter) =>
+      findCol(`option ${letter}`, `choice ${letter}`, `answer ${letter}`, `option ${letter} text`)
+    )
+    let correctCol = findCol('correct answer', 'correct', 'answer', 'correct option', 'answer key')
+
+    // Fall back to template column positions when headers are missing/custom but row 1 looks like data.
+    let firstDataRow = 2
+    if (!questionCol) {
+      questionCol = 1
+      if (type === 'mcq') {
+        optionCols = [2, 3, 4, 5, 6, 7]
+        correctCol = 8
+      }
+      firstDataRow = 1
+    }
+
     if (type === 'mcq' && (!optionCols[0] || !optionCols[1])) {
       throw httpError(400, 'MCQ template needs at least "Option A" and "Option B" columns')
     }
-    const correctCol = findCol('correct answer', 'correct', 'answer')
+
+    // Never pass 0 or -1 to getCell (ExcelJS only supports columns 1..16384).
+    const cellAt = (row, col) => (col > 0 && col <= 16384 ? cellText(row.getCell(col)) : '')
 
     const questions = []
     let skipped = 0
     const lastRow = sheet.rowCount
 
-    for (let r = 2; r <= lastRow; r++) {
+    for (let r = firstDataRow; r <= lastRow; r++) {
       const row = sheet.getRow(r)
-      const text = cellText(row.getCell(questionCol))
+      const text = cellAt(row, questionCol)
       if (!text) continue
       if (/^example\s*:/i.test(text)) { skipped++; continue }
 
@@ -174,16 +198,19 @@ export const uploadExamTemplate = async (req, res, next) => {
       }
 
       const options = optionCols
-        .map((col, i) => ({ key: String.fromCharCode(65 + i), label: col ? cellText(row.getCell(col)) : '' }))
+        .map((col, i) => ({ key: String.fromCharCode(65 + i), label: col ? cellAt(row, col) : '' }))
         .filter((o) => o.label)
       if (options.length < 2) { skipped++; continue }
 
-      let correct = correctCol ? cellText(row.getCell(correctCol)).toUpperCase().slice(0, 1) : 'A'
-      if (!options.some((o) => o.key === correct)) correct = 'A'
+      const answerRaw = correctCol ? cellAt(row, correctCol) : ''
+      const correct = answerRaw.toUpperCase().trim().slice(0, 1)
+      // Skip instead of silently choosing A when the answer key is missing/invalid.
+      if (!options.some((o) => o.key === correct)) { skipped++; continue }
+
       questions.push({ text, options, correctAnswer: correct })
     }
 
-    if (!questions.length) throw httpError(400, 'No valid questions found. Check the Questions tab.')
+    if (!questions.length) throw httpError(400, 'No valid questions found. Check the Questions tab and make sure each MCQ has a valid Correct Answer (A–F).')
     res.json({ questions, count: questions.length, skipped })
   } catch (error) {
     next(error)
