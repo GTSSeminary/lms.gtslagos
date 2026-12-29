@@ -155,6 +155,8 @@ const LecturerDashboard = () => {
     title: '',
     description: '',
     dueDate: '',
+    openAt: '',
+    closeAt: '',
     examType: 'essay',
     planId: '',
     durationMinutes: '',
@@ -163,6 +165,7 @@ const LecturerDashboard = () => {
   })
   const [examEligible, setExamEligible] = useState([])
   const [examSelected, setExamSelected] = useState({})
+  const [examRecipientQuery, setExamRecipientQuery] = useState('')
   const [examSendTarget, setExamSendTarget] = useState(null)
   const [examSending, setExamSending] = useState(false)
   const [examSendResult, setExamSendResult] = useState(null)
@@ -171,6 +174,9 @@ const LecturerDashboard = () => {
   const [examSubmissionsLoading, setExamSubmissionsLoading] = useState(false)
   const [examResultsSending, setExamResultsSending] = useState(false)
   const [examSavedListOpen, setExamSavedListOpen] = useState(false)
+  const [editingExamId, setEditingExamId] = useState(null)
+  const [previewOpen, setPreviewOpen] = useState(false)
+  const [previewExam, setPreviewExam] = useState(null)
   const [markingExams, setMarkingExams] = useState([])
   const [markingLoading, setMarkingLoading] = useState(false)
   const [markingDetail, setMarkingDetail] = useState(null)
@@ -2037,9 +2043,26 @@ const LecturerDashboard = () => {
   const loadExamEligible = async (courseId) => {
     if (!courseId) { setExamEligible([]); return }
     try {
-      const res = await apiClient.get(`/exams/eligible/${courseId}`)
-      setExamEligible(res.data)
-      setExamSelected(Object.fromEntries(res.data.map((s) => [s.id, true])))
+      const [enrolledRes, eligibleRes] = await Promise.allSettled([
+        apiClient.get(`/courses/${courseId}/enrollments`),
+        apiClient.get(`/exams/eligible/${courseId}`),
+      ])
+      const eligibleIds = new Set(
+        (eligibleRes.status === 'fulfilled' ? eligibleRes.value.data : []).map((s) => Number(s.id))
+      )
+      const rows = enrolledRes.status === 'fulfilled'
+        ? enrolledRes.value.data.map((e) => ({
+            id: Number(e.student_id),
+            full_name: e.full_name,
+            email: e.email,
+            matric_no: e.matric_no,
+            batch_id: e.batch_id || null,
+            batch_name: e.batch_name || null,
+            eligible: eligibleIds.has(Number(e.student_id)),
+          }))
+        : []
+      setExamEligible(rows)
+      setExamSelected(Object.fromEntries(rows.map((s) => [s.id, true])))
     } catch { setExamEligible([]) }
   }
 
@@ -2053,6 +2076,43 @@ const LecturerDashboard = () => {
     ],
     correctAnswer: 'A',
   })
+
+  const downloadExamTemplate = async (type) => {
+    try {
+      const res = await apiClient.get(`/exams/templates/${type}/download`, { responseType: 'blob' })
+      const url = URL.createObjectURL(new Blob([res.data], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }))
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${type}_questions_template.xlsx`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      notify(err?.response?.data?.message || 'Failed to download template')
+    }
+  }
+
+  const handleExamTemplateUpload = async (e, type) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+      const res = await apiClient.post(`/exams/templates/${type}/upload`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+      })
+      const questions = res.data.questions || []
+      if (!questions.length) { notify('No questions found in the workbook.'); return }
+      setExamForm((prev) => ({ ...prev, questions }))
+      const skipped = res.data.skipped ? ` ${res.data.skipped} row(s) skipped.` : ''
+      notify(`${questions.length} question(s) loaded from Excel.${skipped}`)
+    } catch (err) {
+      const msg = err?.response?.data?.message
+      notify(typeof msg === 'string' ? msg : 'Failed to read the Excel file')
+    }
+  }
 
   const createExam = async (event) => {
     event.preventDefault()
@@ -2087,29 +2147,36 @@ const LecturerDashboard = () => {
     }
 
     try {
-      const res = await apiClient.post('/exams', {
-        courseId: Number(selectedCourseId),
+      const payload = {
         planId: examForm.planId ? Number(examForm.planId) : null,
         title: examForm.title.trim(),
         description: examForm.description.trim(),
         dueDate: examForm.dueDate || null,
+        openAt: examForm.openAt ? new Date(examForm.openAt).toISOString() : null,
+        closeAt: examForm.closeAt ? new Date(examForm.closeAt).toISOString() : null,
         examType: examForm.examType,
-        durationMinutes: examForm.examType === 'mcq' && Number(examForm.durationMinutes) > 0
+        durationMinutes: (examForm.examType === 'mcq' || examForm.examType === 'essay') && Number(examForm.durationMinutes) > 0
           ? Number(examForm.durationMinutes)
           : null,
-        resultsReleaseAt: examForm.resultsReleaseAt || null,
+        resultsReleaseAt: examForm.resultsReleaseAt ? new Date(examForm.resultsReleaseAt).toISOString() : null,
         questions,
-      })
+      }
+      const res = await (editingExamId
+        ? apiClient.patch(`/exams/${editingExamId}`, payload)
+        : apiClient.post('/exams', { ...payload, courseId: Number(selectedCourseId) }))
       setExamForm({
         title: '',
         description: '',
         dueDate: '',
+        openAt: '',
+        closeAt: '',
         examType: 'essay',
         planId: '',
         durationMinutes: '',
         resultsReleaseAt: '',
         questions: [{ text: '', options: [{ key: 'A', label: '' }, { key: 'B', label: '' }], correctAnswer: 'A' }],
       })
+      setEditingExamId(null)
       await loadExams(selectedCourseId)
       if (res.data?.take_url) {
         notify('MCQ exam saved. Share the quiz link when you send it to students.')
@@ -2153,6 +2220,22 @@ const LecturerDashboard = () => {
   const openExamSend = (exam) => {
     setExamSendTarget(exam)
     setExamSendResult(null)
+    setExamRecipientQuery('')
+  }
+
+  const examRecipientList = examEligible.filter((student) => {
+    const q = examRecipientQuery.trim().toLowerCase()
+    if (!q) return true
+    return [student.full_name, student.matric_no, student.email, student.batch_name]
+      .some((value) => String(value || '').toLowerCase().includes(q))
+  })
+
+  const toggleExamGroup = (memberIds, on) => {
+    setExamSelected((prev) => {
+      const next = { ...prev }
+      memberIds.forEach((id) => { next[id] = on })
+      return next
+    })
   }
 
   const sendExamNow = async () => {
@@ -2177,6 +2260,57 @@ const LecturerDashboard = () => {
     }
   }
 
+  // ── Edit a saved exam (loads it into the Create Exam form) ─────────
+  const openExamEdit = async (exam) => {
+    try {
+      const res = await apiClient.get(`/exams/${exam.id}`)
+      const data = res.data
+      const toLocalInput = (v) => {
+        if (!v) return ''
+        const d = new Date(v)
+        if (Number.isNaN(d.getTime())) return ''
+        const pad = (n) => String(n).padStart(2, '0')
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+      }
+      setExamForm({
+        title: data.title || '',
+        description: data.description || '',
+        dueDate: data.due_date ? String(data.due_date).slice(0, 10) : '',
+        openAt: toLocalInput(data.open_at),
+        closeAt: toLocalInput(data.close_at),
+        examType: data.exam_type || 'essay',
+        planId: data.plan_id ? String(data.plan_id) : '',
+        durationMinutes: data.duration_minutes ? String(data.duration_minutes) : '',
+        resultsReleaseAt: toLocalInput(data.results_release_at),
+        questions: (data.questions || []).map((q) => {
+          if (data.exam_type === 'mcq') {
+            const opts = Array.isArray(q.options) ? q.options : []
+            return {
+              text: q.question_text || '',
+              options: opts.map((o, idx) => ({ key: o.key || String.fromCharCode(65 + idx), label: o.label || o.text || '' })),
+              correctAnswer: q.correct_answer || 'A',
+            }
+          }
+          return { text: q.question_text || '' }
+        }),
+      })
+      setEditingExamId(data.id)
+    } catch (err) {
+      notify(err?.response?.data?.message || 'Failed to load exam for editing')
+    }
+  }
+
+  // ── Preview a saved exam (read-only, lecturer view) ───────────────
+  const openExamPreview = async (exam) => {
+    try {
+      const res = await apiClient.get(`/exams/${exam.id}`)
+      setPreviewExam(res.data)
+      setPreviewOpen(true)
+    } catch (err) {
+      notify(err?.response?.data?.message || 'Failed to load exam for preview')
+    }
+  }
+
   const deleteExamItem = async (examId) => {
     if (!(await dialogConfirm('The exam and its delivery records will be removed. Submissions are kept.', { title: 'Delete exam', confirmLabel: 'Delete' }))) return
     try {
@@ -2191,6 +2325,7 @@ const LecturerDashboard = () => {
   // ── Marking portal ──────────────────────────────────────────────────
   const openMarkingExam = async (exam) => {
     setMarkingDetail(exam)
+    setMarkRow(null)
     setMarkingSubmissions([])
     setMarkingDetailLoading(true)
     try {
@@ -2211,7 +2346,7 @@ const LecturerDashboard = () => {
   }
 
   const saveMark = async () => {
-    if (!markRow) return
+    if (!markRow || !markingDetail) return
     const numeric = Number(markScore)
     if (markScore === '' || Number.isNaN(numeric) || numeric < 0 || numeric > 100) {
       notify('Enter a score between 0 and 100')
@@ -2223,14 +2358,15 @@ const LecturerDashboard = () => {
         score: numeric,
         feedback: markFeedback.trim() || null,
       })
+      const wasAlreadyMarked = markingSubmissions.some((s) => s.id === markRow.id && s.status === 'marked')
       setMarkingSubmissions((prev) => prev.map((s) => (s.id === markRow.id ? { ...s, ...res.data } : s)))
       setMarkRow(null)
       notify('Marked — result published to the student')
       setMarkingExams((prev) => prev.map((e) => (e.id === markingDetail.id
         ? {
             ...e,
-            marked_count: e.marked_count + 1,
-            pending_marking_count: Math.max(0, e.pending_marking_count - 1),
+            marked_count: wasAlreadyMarked ? e.marked_count : e.marked_count + 1,
+            pending_marking_count: wasAlreadyMarked ? e.pending_marking_count : Math.max(0, e.pending_marking_count - 1),
           }
         : e)))
     } catch (err) {
@@ -2437,7 +2573,7 @@ const LecturerDashboard = () => {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setMarkingDetail(null)}
+                  onClick={() => { setMarkingDetail(null); setMarkRow(null) }}
                   className="rounded-lg bg-slate-100 text-slate-700 px-3 py-1.5 text-sm font-medium hover:bg-slate-200 shrink-0"
                 >
                   ← Back
@@ -2452,7 +2588,14 @@ const LecturerDashboard = () => {
                   {markingSubmissions.map((sub) => {
                     const isMcq = markingDetail.exam_type === 'mcq'
                     const isPaper = markingDetail.exam_type === 'paper'
-                    const answers = sub.answers || {}
+                    const rawAnswers = sub.answers
+                    const answers = rawAnswers && typeof rawAnswers === 'object' && !Array.isArray(rawAnswers) ? rawAnswers : {}
+                    const answerText = (value) => {
+                      if (value == null) return ''
+                      if (typeof value === 'string') return value
+                      if (typeof value === 'object') return '[rich answer]'
+                      return String(value)
+                    }
                     const questionText = (id) => {
                       const q = (markingQuestions || []).find((x) => String(x.id) === String(id))
                       return q ? q.question_text : ''
@@ -2462,7 +2605,7 @@ const LecturerDashboard = () => {
                         <div className="flex flex-wrap items-start justify-between gap-2">
                           <div>
                             <p className="font-semibold text-slate-900">{sub.student_name}</p>
-                            <p className="text-xs text-slate-400">{sub.student_email} · {sub.matric_number || 'No matric'} · {sub.submitted_at ? new Date(sub.submitted_at).toLocaleString() : '—'}</p>
+                            <p className="text-xs text-slate-400">{sub.student_email} · {sub.matric_no || 'No matric'} · {sub.submitted_at ? new Date(sub.submitted_at).toLocaleString() : '—'}</p>
                           </div>
                           {sub.status === 'marked' ? (
                             <span className="rounded-full bg-emerald-50 text-emerald-700 px-2 py-0.5 text-xs font-medium">Marked · {sub.score}%</span>
@@ -2483,7 +2626,7 @@ const LecturerDashboard = () => {
                             ) : Object.entries(answers).map(([questionId, text]) => (
                               <div key={questionId} className="rounded-xl bg-slate-50 p-3">
                                 <p className="text-[11px] font-semibold text-slate-400 mb-1">{questionText(questionId) || `Question #${questionId}`}</p>
-                                <p className="text-sm text-slate-700 whitespace-pre-wrap">{String(text)}</p>
+                                <p className="text-sm text-slate-700 whitespace-pre-wrap">{answerText(text)}</p>
                               </div>
                             ))}
                           </div>
@@ -2517,7 +2660,7 @@ const LecturerDashboard = () => {
                               <textarea
                                 rows={2}
                                 className="mt-1 w-full border rounded-lg px-2 py-1.5 text-sm"
-                                placeholder="Comments on the paper…"
+                                placeholder={markingDetail.exam_type === 'paper' ? 'Comments on the paper…' : 'Comments on the essay…'}
                                 readOnly={markRow?.id !== sub.id}
                                 disabled={markRow?.id !== sub.id}
                                 value={markRow?.id === sub.id ? markFeedback : (sub.feedback_text || '')}
@@ -5924,18 +6067,32 @@ const LecturerDashboard = () => {
                   <h3 className="font-semibold text-slate-900">Create Exam</h3>
                   <p className="text-sm text-slate-500">Build questions on the left — live preview on the right. Save when ready, then send to students.</p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setExamSavedListOpen(true)}
-                  className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50 shadow-sm"
-                >
-                  <FileText size={16} />
-                  Saved Exams ({exams.length})
-                </button>
+                <div className="flex items-center gap-2">
+                  {examForm.examType !== 'paper' && examForm.questions.length > 0 ? (
+                    <span className="text-xs font-semibold text-indigo-700 bg-indigo-50 border border-indigo-100 rounded-lg px-2.5 py-1.5">
+                      {examForm.questions.length} question{examForm.questions.length > 1 ? 's' : ''} loaded
+                    </span>
+                  ) : null}
+                  <button
+                    type="submit"
+                    form="create-exam-form"
+                    className="btn btn-primary rounded-xl px-4 py-2 text-sm font-semibold shadow-sm"
+                  >
+                    {editingExamId ? 'Save Changes' : 'Save Exam'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExamSavedListOpen(true)}
+                    className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50 shadow-sm"
+                  >
+                    <FileText size={16} />
+                    Saved Exams ({exams.length})
+                  </button>
+                </div>
               </div>
 
-              <div className="flex-1 min-h-0 grid xl:grid-cols-[1.15fr_0.85fr] gap-4 overflow-hidden">
-                <form onSubmit={createExam} className="card card-hover flex flex-col overflow-hidden">
+              <div className="flex-1 min-h-0 grid xl:grid-cols-[1.15fr_0.85fr] xl:grid-rows-[minmax(0,1fr)] gap-4 overflow-y-auto xl:overflow-hidden">
+                <form id="create-exam-form" onSubmit={createExam} className="card card-hover flex flex-col overflow-hidden min-h-0 max-h-[75dvh] xl:max-h-none xl:h-full">
                   <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
                     <div>
                       <p className="text-sm font-medium text-slate-700 mb-1.5">Course</p>
@@ -5952,31 +6109,73 @@ const LecturerDashboard = () => {
                       ))}
                     </select>
                   </div>
-                  <div className="grid sm:grid-cols-2 gap-3">
-                    <div>
-                      <p className="text-sm font-medium text-slate-700 mb-1.5">Plan (academic year)</p>
-                      <select
-                        className="w-full border rounded-lg px-3 py-2 text-sm"
-                        value={examForm.planId}
-                        onChange={(event) => setExamForm((prev) => ({ ...prev, planId: event.target.value }))}
-                      >
-                        <option value="">None (general exam)</option>
-                        {plans.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name} — {p.year}{p.is_active ? ' (active)' : ''}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <p className="text-sm font-medium text-slate-700 mb-1.5">Due date</p>
-                      <input className="w-full border rounded-lg px-3 py-2 text-sm" type="date" value={examForm.dueDate} onChange={(event) => setExamForm((prev) => ({ ...prev, dueDate: event.target.value }))} />
-                    </div>
+                  <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+                    <p className="text-xs font-bold uppercase tracking-[0.08em] text-slate-500">Exam details</p>
+                    <input className="w-full border rounded-lg px-3 py-2.5 text-sm" placeholder="Exam title (e.g. 2026 Plan — Final Exam)" value={examForm.title} onChange={(event) => setExamForm((prev) => ({ ...prev, title: event.target.value }))} required />
+                    <textarea className="w-full min-h-20 border rounded-lg px-3 py-2 text-sm" placeholder="Instructions / description (optional)" value={examForm.description} onChange={(event) => setExamForm((prev) => ({ ...prev, description: event.target.value }))} />
                   </div>
 
-                  <div>
-                    <p className="text-sm font-medium text-slate-700 mb-1.5">Exam Type</p>
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+                    <p className="text-xs font-bold uppercase tracking-[0.08em] text-slate-500">Schedule</p>
+                    <div className="grid sm:grid-cols-2 gap-3">
+                      <label className="text-sm text-slate-600">
+                        Opens at (optional)
+                        <input className="mt-1 w-full border rounded-lg px-3 py-2 text-sm" type="datetime-local" value={examForm.openAt || ''} onChange={(event) => setExamForm((prev) => ({ ...prev, openAt: event.target.value }))} />
+                        <span className="block text-xs text-slate-400 mt-1">Students cannot take the exam before this.</span>
+                      </label>
+                      <label className="text-sm text-slate-600">
+                        Closes at (optional)
+                        <input className="mt-1 w-full border rounded-lg px-3 py-2 text-sm" type="datetime-local" value={examForm.closeAt || ''} onChange={(event) => setExamForm((prev) => ({ ...prev, closeAt: event.target.value }))} />
+                        <span className="block text-xs text-slate-400 mt-1">Students cannot take the exam after this.</span>
+                      </label>
+                    </div>
+                    <div className="grid sm:grid-cols-2 gap-3">
+                      <label className="text-sm text-slate-600">
+                        Plan (academic year)
+                        <select
+                          className="mt-1 w-full border rounded-lg px-3 py-2 text-sm"
+                          value={examForm.planId}
+                          onChange={(event) => setExamForm((prev) => ({ ...prev, planId: event.target.value }))}
+                        >
+                          <option value="">None (general exam)</option>
+                          {plans.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name} — {p.year}{p.is_active ? ' (active)' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {(examForm.examType === 'mcq' || examForm.examType === 'essay') && (
+                        <label className="text-sm text-slate-600">
+                          Timer (minutes — optional)
+                          <input
+                            type="number"
+                            min="1"
+                            max="600"
+                            className="mt-1 w-full border rounded-lg px-3 py-2 text-sm"
+                            placeholder="e.g. 60 — blank = untimed"
+                            value={examForm.durationMinutes}
+                            onChange={(event) => setExamForm((prev) => ({ ...prev, durationMinutes: event.target.value }))}
+                          />
+                        </label>
+                      )}
+                    </div>
+                    {examForm.examType === 'mcq' && (
+                      <label className="block text-sm text-slate-600 max-w-sm">
+                        Results release date (optional)
+                        <input
+                          type="datetime-local"
+                          className="mt-1 w-full border rounded-lg px-3 py-2 text-sm"
+                          value={examForm.resultsReleaseAt || ''}
+                          onChange={(event) => setExamForm((prev) => ({ ...prev, resultsReleaseAt: event.target.value }))}
+                        />
+                      </label>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+                    <p className="text-xs font-bold uppercase tracking-[0.08em] text-slate-500">Exam type</p>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                       {[
                         { key: 'essay', label: 'Essay', hint: 'Questions emailed to students' },
                         { key: 'mcq', label: 'MCQ', hint: 'In-system quiz + access ID' },
@@ -6003,35 +6202,21 @@ const LecturerDashboard = () => {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <input className="w-full border rounded-lg px-3 py-2.5 text-sm" placeholder="Exam title (e.g. 2026 Plan — Final Exam)" value={examForm.title} onChange={(event) => setExamForm((prev) => ({ ...prev, title: event.target.value }))} required />
-                    {examForm.examType === 'mcq' && (
-                      <label className="text-sm text-slate-600">
-                        Timer (minutes — optional)
-                        <input
-                          type="number"
-                          min="1"
-                          max="600"
-                          className="mt-1 w-full border rounded-lg px-3 py-2 text-sm"
-                          placeholder="e.g. 60 — blank = untimed"
-                          value={examForm.durationMinutes}
-                          onChange={(event) => setExamForm((prev) => ({ ...prev, durationMinutes: event.target.value }))}
-                        />
-                      </label>
-                    )}
-                    {examForm.examType === 'mcq' && (
-                      <label className="text-sm text-slate-600">
-                        Results release date (optional)
-                        <input
-                          type="datetime-local"
-                          className="mt-1 w-full border rounded-lg px-3 py-2 text-sm"
-                          value={examForm.resultsReleaseAt || ''}
-                          onChange={(event) => setExamForm((prev) => ({ ...prev, resultsReleaseAt: event.target.value }))}
-                        />
-                      </label>
-                    )}
-                  </div>
-                  <textarea className="w-full min-h-20 border rounded-lg px-3 py-2 text-sm" placeholder="Instructions / description" value={examForm.description} onChange={(event) => setExamForm((prev) => ({ ...prev, description: event.target.value }))} />
+                  {(examForm.examType === 'mcq' || examForm.examType === 'essay') ? (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="text-sm font-medium text-slate-800">Bulk upload questions (Excel)</p>
+                        <p className="text-xs text-slate-500 mt-0.5">Download the Excel template, fill in the Questions sheet, then upload it.</p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button type="button" onClick={() => downloadExamTemplate(examForm.examType)} className="btn btn-ghost btn-sm">Download Excel template</button>
+                        <label className="btn btn-primary btn-sm cursor-pointer">
+                          Upload Excel file
+                          <input type="file" accept=".xlsx" className="hidden" onChange={(e) => handleExamTemplateUpload(e, examForm.examType)} />
+                        </label>
+                      </div>
+                    </div>
+                  ) : null}
 
                   {examForm.examType === 'paper' ? (
                     <div className="rounded-xl border border-amber-100 bg-amber-50 px-4 py-3 text-sm text-amber-800">
@@ -6193,20 +6378,20 @@ const LecturerDashboard = () => {
                   )}
 
                     </div>
-                  <div className="shrink-0 px-5 py-4 border-t border-slate-100 bg-white">
-                    <button className="w-full btn btn-primary rounded-xl px-4 py-3 text-sm font-semibold">Save Exam</button>
+                  <div className="shrink-0 sticky bottom-0 z-10 px-5 py-4 border-t border-slate-100 bg-white shadow-[0_-4px_14px_rgba(15,23,42,0.06)]">
+                    <button type="submit" className="w-full btn btn-primary rounded-xl px-4 py-3 text-sm font-semibold">{editingExamId ? 'Save Changes' : 'Save Exam'}</button>
                   </div>
                 </form>
 
                 {/* Live preview */}
-                <div className="card card-pad card-hover sticky top-4">
-                  <div className="flex items-center justify-between mb-4">
+                <div className="card card-pad card-hover min-h-0 flex flex-col overflow-hidden xl:h-full">
+                  <div className="flex items-center justify-between mb-4 shrink-0">
                     <h3 className="font-semibold text-slate-900">Student preview</h3>
                     <span className={`text-[10px] font-semibold uppercase tracking-wide rounded-full px-2 py-0.5 ${examForm.examType === 'mcq' ? 'bg-sky-100 text-indigo-700' : 'bg-indigo-50 text-indigo-600'}`}>
                       {examForm.examType === 'mcq' ? 'MCQ' : examForm.examType === 'paper' ? 'Paper' : 'Essay'}
                     </span>
                   </div>
-                  <div className="rounded-xl border border-slate-100 bg-slate-50 p-4 space-y-4 max-h-[70vh] overflow-y-auto">
+                  <div className="rounded-xl border border-slate-100 bg-slate-50 p-4 space-y-4 flex-1 min-h-0 overflow-y-auto">
                     <div>
                       <p className="text-lg font-bold text-slate-900">{examForm.title || 'Untitled exam'}</p>
                       {examForm.description ? <p className="text-sm text-slate-600 mt-1">{examForm.description}</p> : null}
@@ -6314,7 +6499,9 @@ const LecturerDashboard = () => {
                           {' • '}{exam.delivery_count} delivered
                           {exam.exam_type === 'mcq' ? ` • ${exam.submission_count || 0} submitted` : ''}
                           {exam.plan_name ? ` • ${exam.plan_name} (${exam.plan_year})` : ''}
-                          {exam.due_date ? ` • Due ${fmtDate(exam.due_date)}` : ''}
+                          {exam.open_at || exam.close_at
+                            ? ` • ${exam.open_at ? `Opens ${fmtDate(exam.open_at)}` : 'Anytime'} → ${exam.close_at ? `Closes ${fmtDate(exam.close_at)}` : 'no close'}`
+                            : exam.due_date ? ` • Due ${fmtDate(exam.due_date)}` : ''}
                         </p>
                         {exam.take_url ? (
                           <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -6369,6 +6556,20 @@ const LecturerDashboard = () => {
                       ) : null}
                       <button
                         type="button"
+                        onClick={() => { setExamSavedListOpen(false); openExamEdit(exam) }}
+                        className="text-xs rounded-lg bg-indigo-50 text-indigo-700 px-3 py-1.5 hover:bg-sky-100"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setExamSavedListOpen(false); openExamPreview(exam) }}
+                        className="text-xs rounded-lg bg-slate-100 text-slate-700 px-3 py-1.5 hover:bg-slate-200"
+                      >
+                        Preview
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => deleteExamItem(exam.id)}
                         className="text-xs rounded-lg bg-rose-50 text-rose-600 px-3 py-1.5 hover:bg-rose-100"
                       >
@@ -6378,6 +6579,70 @@ const LecturerDashboard = () => {
                   </div>
                 ))
               )}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Exam preview modal */}
+      {previewOpen && previewExam ? (
+        <div
+          className="fixed inset-0 bg-black/40 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+          onClick={() => setPreviewOpen(false)}
+        >
+          <div
+            className="bg-white rounded-[24px] shadow-2xl max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden isolate"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="shrink-0 px-6 py-4 border-b border-slate-100 bg-white flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-semibold text-slate-900">Exam Preview</h3>
+                <p className="text-xs text-slate-500 mt-0.5">{previewExam.title}</p>
+              </div>
+              <button type="button" onClick={() => setPreviewOpen(false)} className="rounded-lg p-1 hover:bg-slate-100">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto p-6 space-y-4">
+              <div className="flex flex-wrap gap-2">
+                <span className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${previewExam.exam_type === 'mcq' ? 'bg-sky-100 text-indigo-700' : 'bg-indigo-50 text-indigo-600'}`}>
+                  {previewExam.exam_type === 'mcq' ? 'MCQ' : previewExam.exam_type === 'paper' ? 'Paper' : 'Essay'}
+                </span>
+                {previewExam.due_date && !previewExam.open_at && !previewExam.close_at ? <span className="rounded-full bg-slate-100 text-slate-600 px-2.5 py-0.5 text-xs font-semibold">Due {fmtDate(previewExam.due_date)}</span> : null}
+                {previewExam.open_at ? <span className="rounded-full bg-slate-100 text-slate-600 px-2.5 py-0.5 text-xs font-semibold">Opens {new Date(previewExam.open_at).toLocaleString()}</span> : null}
+                {previewExam.close_at ? <span className="rounded-full bg-slate-100 text-slate-600 px-2.5 py-0.5 text-xs font-semibold">Closes {new Date(previewExam.close_at).toLocaleString()}</span> : null}
+                {(previewExam.delivery_count ?? 0) > 0 || (previewExam.submission_count ?? 0) > 0 ? (
+                  <span className="rounded-full bg-slate-100 text-slate-600 px-2.5 py-0.5 text-xs font-semibold">{previewExam.delivery_count ?? 0} delivered · {(previewExam.submission_count ?? 0)} submitted</span>
+                ) : null}
+              </div>
+              {previewExam.description ? <p className="text-sm text-slate-600">{previewExam.description}</p> : null}
+              {(previewExam.questions || []).length === 0 ? (
+                <p className="text-sm text-slate-400">This exam has no preset questions.</p>
+              ) : previewExam.exam_type === 'mcq' ? (
+                (previewExam.questions || []).map((q, idx) => (
+                  <div key={idx} className="rounded-xl border border-slate-200 p-4 space-y-2">
+                    <p className="text-sm font-semibold text-slate-900">
+                      <span className="text-slate-400 mr-1.5">Q{idx + 1}.</span>{q.question_text || q.text || '—'}
+                    </p>
+                    {(Array.isArray(q.options) ? q.options : []).map((o, i) => (
+                      <p key={i} className={`text-sm ${o.key === q.correct_answer ? 'text-emerald-700 font-semibold' : 'text-slate-600'}`}>
+                        {o.key}. {o.label || o.text || '—'}{o.key === q.correct_answer ? ' ✓' : ''}
+                      </p>
+                    ))}
+                  </div>
+                ))
+              ) : (
+                (previewExam.questions || []).map((q, idx) => (
+                  <div key={idx} className="rounded-xl border border-slate-200 p-4">
+                    <p className="text-sm font-semibold text-slate-900">
+                      <span className="text-slate-400 mr-1.5">Q{idx + 1}.</span>{q.question_text || q.text || '—'}
+                    </p>
+                  </div>
+                ))
+              )}
+            </div>
+            <div className="shrink-0 px-6 py-3 border-t border-slate-100 bg-white flex justify-end gap-2">
+              <button type="button" onClick={() => setPreviewOpen(false)} className="px-4 py-2 text-sm rounded-lg bg-slate-100 hover:bg-slate-200">Close</button>
             </div>
           </div>
         </div>
@@ -6463,7 +6728,7 @@ const LecturerDashboard = () => {
           onClick={() => setExamSendTarget(null)}
         >
           <div
-            className="bg-white rounded-[24px] shadow-2xl max-w-lg w-full max-h-[90vh] flex flex-col overflow-hidden isolate"
+            className="bg-white rounded-[24px] shadow-2xl max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden isolate"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="shrink-0 px-6 py-4 border-b border-slate-100 bg-white flex items-start justify-between gap-3">
@@ -6475,59 +6740,125 @@ const LecturerDashboard = () => {
                 <X size={18} />
               </button>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto p-6 space-y-4">
 
-            <div className="flex items-center justify-between mb-2">
-              <p className="text-sm font-semibold text-slate-700">Recipients ({examEligible.filter((s) => examSelected[s.id]).length})</p>
-              <div className="flex gap-2 text-xs">
-                <button
-                  type="button"
-                  className="rounded-lg bg-slate-100 px-2.5 py-1 hover:bg-slate-200"
-                  onClick={() => setExamSelected(Object.fromEntries(examEligible.map((s) => [s.id, true])))}
-                >
-                  All
-                </button>
-                <button
-                  type="button"
-                  className="rounded-lg bg-slate-100 px-2.5 py-1 hover:bg-slate-200"
-                  onClick={() => setExamSelected(Object.fromEntries(examEligible.map((s) => [s.id, false])))}
-                >
-                  None
-                </button>
-              </div>
-            </div>
-            <p className="text-xs text-slate-500 mb-3">Students listed are those eligible for this course (by attendance). Uncheck anyone you don't want to receive it.</p>
+            <div className="flex-1 min-h-0 overflow-y-auto p-6">
+              <div className="grid md:grid-cols-[1.35fr_1fr] gap-5">
+                {/* Left: pick recipients */}
+                <div className="min-w-0 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-sm font-semibold text-slate-700">Students ({examRecipientList.length})</p>
+                    <div className="flex gap-2 text-xs">
+                      <button type="button" className="rounded-lg bg-slate-100 px-2.5 py-1 hover:bg-slate-200" onClick={() => setExamSelected(Object.fromEntries(examRecipientList.map((s) => [s.id, true])))}>All</button>
+                      <button type="button" className="rounded-lg bg-slate-100 px-2.5 py-1 hover:bg-slate-200" onClick={() => setExamSelected(Object.fromEntries(examRecipientList.map((s) => [s.id, false])))}>None</button>
+                    </div>
+                  </div>
 
-            <div className="border border-slate-200 rounded-xl max-h-56 overflow-y-auto divide-y divide-slate-100">
-              {examEligible.map((student) => (
-                <label key={student.id} className="flex items-center gap-3 px-3 py-2 hover:bg-slate-50 cursor-pointer">
                   <input
-                    type="checkbox"
-                    className="w-4 h-4 rounded"
-                    checked={Boolean(examSelected[student.id])}
-                    onChange={(e) => setExamSelected((prev) => ({ ...prev, [student.id]: e.target.checked }))}
+                    className="w-full border rounded-lg px-3 py-2 text-sm"
+                    placeholder="Filter by name, matric, email or group…"
+                    value={examRecipientQuery}
+                    onChange={(e) => setExamRecipientQuery(e.target.value)}
                   />
-                  <span className="text-sm text-slate-900">{student.full_name}</span>
-                  <span className="text-xs text-slate-500 ml-auto">{student.matric_no}</span>
-                </label>
-              ))}
-              {examEligible.length === 0 ? (
-                <p className="text-sm text-slate-400 p-4 text-center">No eligible students for this course yet.</p>
-              ) : null}
+
+                  {(() => {
+                    const groups = [...new Map(
+                      examEligible.filter((st) => st.batch_id).map((st) => [st.batch_id, st.batch_name || `Batch ${st.batch_id}`])
+                    ).entries()]
+                    if (!groups.length) return null
+                    return (
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs hover:bg-slate-200"
+                          onClick={() => toggleExamGroup(examEligible.map((st) => st.id), true)}
+                        >
+                          All enrolled
+                        </button>
+                        {groups.map(([batchId, name]) => {
+                          const members = examEligible.filter((st) => st.batch_id === batchId)
+                          const allOn = members.every((st) => examSelected[st.id])
+                          return (
+                            <button
+                              key={batchId}
+                              type="button"
+                              onClick={() => toggleExamGroup(members.map((st) => st.id), !allOn)}
+                              className={`rounded-lg px-2.5 py-1 text-xs ${allOn ? 'bg-indigo-100 text-indigo-700 hover:bg-indigo-200' : 'bg-slate-100 hover:bg-slate-200'}`}
+                            >
+                              {name} ({members.length})
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )
+                  })()}
+
+                  <div className="border border-slate-200 rounded-xl max-h-[46vh] overflow-y-auto divide-y divide-slate-100">
+                    {examRecipientList.map((student) => (
+                      <label key={student.id} className="flex items-center gap-3 px-3 py-2 hover:bg-slate-50 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          className="w-4 h-4 rounded"
+                          checked={Boolean(examSelected[student.id])}
+                          onChange={(e) => setExamSelected((prev) => ({ ...prev, [student.id]: e.target.checked }))}
+                        />
+                        <span className="min-w-0">
+                          <span className="block text-sm text-slate-900 truncate">{student.full_name}</span>
+                          <span className="block text-xs text-slate-500 truncate">{student.matric_no || 'No matric'} · {student.email}</span>
+                        </span>
+                        <span className="ml-auto flex items-center gap-1 shrink-0">
+                          {student.batch_name ? <span className="text-[10px] font-semibold uppercase tracking-wide rounded-full bg-indigo-50 text-indigo-600 px-2 py-0.5">{student.batch_name}</span> : null}
+                          {student.eligible === false ? <span className="text-[10px] font-semibold uppercase tracking-wide rounded-full bg-amber-50 text-amber-600 px-2 py-0.5">below attendance</span> : null}
+                        </span>
+                      </label>
+                    ))}
+                    {examRecipientList.length === 0 ? (
+                      <p className="text-sm text-slate-400 p-4 text-center">{examEligible.length === 0 ? 'No enrolled students for this course yet.' : 'No students match this filter.'}</p>
+                    ) : null}
+                  </div>
+                </div>
+
+                {/* Right: preview of selected recipients */}
+                <div className="min-w-0 flex flex-col rounded-xl border border-slate-200 bg-slate-50/60 p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-sm font-semibold text-slate-700">Selected ({examEligible.filter((s) => examSelected[s.id]).length})</p>
+                    <button type="button" className="text-xs text-slate-500 hover:text-rose-600" onClick={() => setExamSelected({})}>Clear</button>
+                  </div>
+                  <div className="mt-2 flex-1 min-h-0 max-h-[46vh] overflow-y-auto space-y-1.5">
+                    {examEligible.filter((s) => examSelected[s.id]).length === 0 ? (
+                      <p className="text-xs text-slate-400 py-6 text-center">No students selected yet.</p>
+                    ) : (
+                      examEligible.filter((s) => examSelected[s.id]).map((student) => (
+                        <div key={student.id} className="flex items-center gap-2 rounded-lg bg-white border border-slate-200 px-2.5 py-1.5">
+                          <span className="min-w-0 flex-1">
+                            <span className="block text-xs font-medium text-slate-800 truncate">{student.full_name}</span>
+                            <span className="block text-[11px] text-slate-400 truncate">{student.matric_no || student.email}</span>
+                          </span>
+                          <button
+                            type="button"
+                            className="rounded p-0.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                            onClick={() => setExamSelected((prev) => ({ ...prev, [student.id]: false }))}
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                  {examSendResult ? (
+                    <div className="mt-3 rounded-xl bg-white border border-slate-200 px-3 py-2.5 text-sm">
+                      <p className="text-emerald-700 font-medium">Sent to {examSendResult.sent} of {examSendResult.total} student(s).</p>
+                      {examSendResult.failed > 0 ? (
+                        <p className="text-rose-600 mt-1">{examSendResult.failed} failed:</p>
+                      ) : null}
+                      {examSendResult.errors?.slice(0, 5).map((err, i) => (
+                        <p key={i} className="text-xs text-slate-500 mt-1">{err.student}: {err.error}</p>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
             </div>
 
-            {examSendResult ? (
-              <div className="rounded-xl bg-slate-50 border border-slate-200 px-4 py-3 text-sm">
-                <p className="text-emerald-700 font-medium">Sent to {examSendResult.sent} of {examSendResult.total} student(s).</p>
-                {examSendResult.failed > 0 ? (
-                  <p className="text-rose-600 mt-1">{examSendResult.failed} failed (see errors):</p>
-                ) : null}
-                {examSendResult.errors?.slice(0, 5).map((err, i) => (
-                  <p key={i} className="text-xs text-slate-500 mt-1">{err.student}: {err.error}</p>
-                ))}
-              </div>
-            ) : null}
-            </div>
             <div className="shrink-0 px-6 py-4 border-t border-slate-100 bg-white flex gap-2 justify-end">
               <button
                 type="button"
@@ -6538,11 +6869,11 @@ const LecturerDashboard = () => {
               </button>
               <button
                 type="button"
-                disabled={examSending}
+                disabled={examSending || examEligible.filter((s) => examSelected[s.id]).length === 0}
                 onClick={sendExamNow}
                 className="px-4 py-2 text-sm btn btn-primary disabled:opacity-50"
               >
-                {examSending ? 'Sending…' : 'Send Exam'}
+                {examSending ? 'Sending…' : `Send Exam (${examEligible.filter((s) => examSelected[s.id]).length})`}
               </button>
             </div>
           </div>

@@ -32,7 +32,47 @@ const normalizeMcqOptions = (options) => {
     .filter(Boolean)
 }
 
-const getExamById = async (id) => {
+// Parse the optional open/close window from a request body.
+// Returns { openAt, closeAt } (ISO strings or null) or throws on bad input.
+const parseExamWindow = (body) => {
+  const parse = (value, label) => {
+    if (value === undefined) return undefined
+    if (!value) return null
+    const d = new Date(value)
+    if (Number.isNaN(d.getTime())) throw httpError(400, `Invalid ${label} date`)
+    return d.toISOString()
+  }
+  const openAt = parse(body?.openAt, 'open')
+  const closeAt = parse(body?.closeAt, 'close')
+  if (openAt && closeAt && new Date(closeAt) <= new Date(openAt)) {
+    throw httpError(400, 'The exam close date must be after the open date')
+  }
+  return { openAt, closeAt }
+}
+
+// Validate an exam question payload (as sent by the create/update forms).
+// Returns { questions } with the valid questions, or { error }.
+const validateExamQuestionPayload = (type, qs) => {
+  const questions = Array.isArray(qs) ? qs : []
+  if (type === 'mcq') {
+    const valid = questions.filter((q) => {
+      const text = String(q?.text || q?.questionText || '').trim()
+      const opts = normalizeMcqOptions(q?.options)
+      const correct = String(q?.correctAnswer || q?.correct_answer || '').toUpperCase()
+      return text && opts.length >= 2 && opts.some((o) => o.key === correct)
+    })
+    if (!valid.length) return { error: 'MCQ exams need at least one question with 2+ options and a correct answer' }
+    return { questions: valid }
+  }
+  if (type === 'essay') {
+    const valid = questions.filter((q) => String(q?.text || q?.questionText || '').trim())
+    if (!valid.length) return { error: 'Add at least one exam question' }
+    return { questions: valid }
+  }
+  return { questions: [] }
+}
+
+const fetchExamById = async (id) => {
   const examResult = await query('SELECT * FROM exams WHERE id = $1', [id])
   if (!examResult.rows.length) return null
 
@@ -63,6 +103,19 @@ const getExamById = async (id) => {
   }
 }
 
+// GET /exams/:examId
+export const getExamById = async (req, res, next) => {
+  try {
+    const examId = Number(req.params.examId)
+    if (!examId) throw httpError(400, 'Valid examId is required')
+    const exam = await fetchExamById(examId)
+    if (!exam) throw httpError(404, 'Exam not found')
+    res.json(exam)
+  } catch (error) {
+    next(error)
+  }
+}
+
 export const createExam = async (req, res, next) => {
   const client = await pool.connect()
   try {
@@ -90,12 +143,15 @@ export const createExam = async (req, res, next) => {
     }
     // 'paper' exams need no pre-set questions — students write one formatted paper in the LMS
 
-    // Timer: MCQ exams can specify a duration in minutes (paper/essay never time-limited)
+    // Timer: MCQ/Essay exams can specify a duration in minutes (paper not timed here)
     const parsedDuration = Number(req.body.durationMinutes)
     const durationMinutes =
-      type === 'mcq' && Number.isFinite(parsedDuration) && parsedDuration > 0
+      (type === 'mcq' || type === 'essay') && Number.isFinite(parsedDuration) && parsedDuration > 0
         ? Math.min(600, Math.round(parsedDuration))
         : null
+
+    // Optional open/close window (when students may take the exam)
+    const { openAt, closeAt } = parseExamWindow(req.body)
 
     // Optional date when MCQ results become visible to students
     let resultsReleaseAt = null
@@ -109,11 +165,11 @@ export const createExam = async (req, res, next) => {
 
     await client.query('BEGIN')
 
-    const publicToken = type === 'mcq' ? generatePublicToken() : null
+    const publicToken = (type === 'mcq' || type === 'essay') ? generatePublicToken() : null
 
     const examResult = await client.query(
-      `INSERT INTO exams (course_id, batch_id, plan_id, title, description, due_date, exam_type, duration_minutes, results_release_at, quiz_url, public_token, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      `INSERT INTO exams (course_id, batch_id, plan_id, title, description, due_date, exam_type, duration_minutes, results_release_at, quiz_url, public_token, created_by, open_at, close_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
        RETURNING *`,
       [
         courseId,
@@ -128,6 +184,8 @@ export const createExam = async (req, res, next) => {
         null,
         publicToken,
         req.user.userId,
+        openAt ?? null,
+        closeAt ?? null,
       ]
     )
 
@@ -158,10 +216,128 @@ export const createExam = async (req, res, next) => {
 
     await client.query('COMMIT')
 
-    const created = await getExamById(exam.id)
+    const created = await fetchExamById(exam.id)
     res.status(201).json(created)
   } catch (error) {
     await client.query('ROLLBACK')
+    next(error)
+  } finally {
+    client.release()
+  }
+}
+
+// Update an existing exam: edit metadata and/or replace its preset
+// questions (when `questions` is provided).
+export const updateExam = async (req, res, next) => {
+  const client = await pool.connect()
+  try {
+    const examId = Number(req.params.examId)
+    if (!examId) throw httpError(400, 'Valid examId is required')
+    const { title, description, dueDate, batchId, planId, durationMinutes, resultsReleaseAt, questions } = req.body || {}
+    const { openAt, closeAt } = parseExamWindow(req.body)
+
+    const examResult = await client.query('SELECT * FROM exams WHERE id = $1', [examId])
+    if (!examResult.rows.length) throw httpError(404, 'Exam not found')
+    const exam = examResult.rows[0]
+
+    // Validate batchId against the exam's course
+    if (batchId !== undefined && batchId) {
+      const batchResult = await client.query('SELECT id, course_id FROM batches WHERE id = $1', [batchId])
+      if (!batchResult.rows.length) throw httpError(404, 'Batch not found')
+      if (Number(batchResult.rows[0].course_id) !== Number(exam.course_id)) throw httpError(400, 'Batch does not belong to this course')
+    }
+
+    // Question replacement (validated before any write)
+    let questionPayload = null
+    if (questions !== undefined) {
+      const v = validateExamQuestionPayload(exam.exam_type, questions)
+      if (v.error) throw httpError(400, v.error)
+      questionPayload = v.questions
+    }
+
+    let durationValue = exam.duration_minutes
+    if (durationMinutes !== undefined) {
+      if (durationMinutes === null || durationMinutes === '') {
+        durationValue = null
+      } else {
+        const n = Number(durationMinutes)
+        if (!Number.isFinite(n) || n <= 0 || n > 600) throw httpError(400, 'Duration must be a number between 1 and 600')
+        durationValue = Math.round(n)
+      }
+    }
+
+    let releaseValue = exam.results_release_at
+    if (resultsReleaseAt !== undefined) {
+      if (!resultsReleaseAt) {
+        releaseValue = null
+      } else {
+        const d = new Date(resultsReleaseAt)
+        if (Number.isNaN(d.getTime())) throw httpError(400, 'Invalid resultsReleaseAt date')
+        releaseValue = d.toISOString()
+      }
+    }
+
+    await client.query('BEGIN')
+
+    if (title !== undefined) {
+      if (!String(title || '').trim()) throw httpError(400, 'Title is required')
+      await client.query('UPDATE exams SET title = $1 WHERE id = $2', [String(title).trim(), examId])
+    }
+    if (description !== undefined) {
+      await client.query('UPDATE exams SET description = $1 WHERE id = $2', [description ? String(description).trim() : null, examId])
+    }
+    if (dueDate !== undefined) {
+      await client.query('UPDATE exams SET due_date = $1 WHERE id = $2', [dueDate || null, examId])
+    }
+    if (batchId !== undefined) {
+      await client.query('UPDATE exams SET batch_id = $1 WHERE id = $2', [batchId || null, examId])
+    }
+    if (planId !== undefined) {
+      await client.query('UPDATE exams SET plan_id = $1 WHERE id = $2', [planId || null, examId])
+    }
+    if (durationMinutes !== undefined) {
+      await client.query('UPDATE exams SET duration_minutes = $1 WHERE id = $2', [durationValue, examId])
+    }
+    if (resultsReleaseAt !== undefined) {
+      await client.query('UPDATE exams SET results_release_at = $1 WHERE id = $2', [releaseValue, examId])
+    }
+    if (openAt !== undefined) {
+      await client.query('UPDATE exams SET open_at = $1 WHERE id = $2', [openAt, examId])
+    }
+    if (closeAt !== undefined) {
+      // Validate against the stored open date when only close is being changed
+      const effectiveOpen = openAt !== undefined ? openAt : exam.open_at
+      if (closeAt && effectiveOpen && new Date(closeAt) <= new Date(effectiveOpen)) {
+        throw httpError(400, 'The exam close date must be after the open date')
+      }
+      await client.query('UPDATE exams SET close_at = $1 WHERE id = $2', [closeAt, examId])
+    }
+    if (questionPayload) {
+      await client.query('DELETE FROM exam_questions WHERE exam_id = $1', [examId])
+      for (let i = 0; i < questionPayload.length; i++) {
+        const q = questionPayload[i]
+        const text = String(q?.text || q?.questionText || '').trim()
+        if (exam.exam_type === 'mcq') {
+          const opts = normalizeMcqOptions(q?.options)
+          const correct = String(q?.correctAnswer || q?.correct_answer || '').toUpperCase()
+          await client.query(
+            'INSERT INTO exam_questions (exam_id, question_text, order_index, options, correct_answer) VALUES ($1, $2, $3, $4, $5)',
+            [examId, text, i, JSON.stringify(opts), correct]
+          )
+        } else {
+          await client.query(
+            'INSERT INTO exam_questions (exam_id, question_text, order_index) VALUES ($1, $2, $3)',
+            [examId, text, i]
+          )
+        }
+      }
+    }
+    await client.query('COMMIT')
+
+    const updated = await fetchExamById(examId)
+    res.json(updated)
+  } catch (error) {
+    try { await client.query('ROLLBACK') } catch {}
     next(error)
   } finally {
     client.release()
@@ -193,7 +369,7 @@ export const listExamsByCourse = async (req, res, next) => {
 
     const rows = result.rows.map((ex) => ({
       ...ex,
-      take_url: ex.exam_type === 'mcq' && ex.public_token ? quizTakeUrl(ex.public_token) : null,
+      take_url: ['mcq','essay'].includes(ex.exam_type) && ex.public_token ? quizTakeUrl(ex.public_token) : null,
     }))
 
     res.json(rows)
@@ -232,7 +408,7 @@ export const sendExam = async (req, res, next) => {
     const examId = Number(req.params.examId)
     if (!examId) throw httpError(400, 'Valid examId is required')
 
-    const { studentIds } = req.body
+    const { studentIds, batchIds, sendAll } = req.body
 
     const examResult = await client.query(
       `SELECT ex.*, c.title AS course_title
@@ -244,8 +420,8 @@ export const sendExam = async (req, res, next) => {
     if (!examResult.rows.length) throw httpError(404, 'Exam not found')
     const exam = examResult.rows[0]
 
-    // Ensure MCQ exams have a public take token
-    if (exam.exam_type === 'mcq' && !exam.public_token) {
+    // Ensure MCQ/essay exams have a public take token (email access-code link flow)
+    if (['mcq', 'essay'].includes(exam.exam_type) && !exam.public_token) {
       const token = generatePublicToken()
       await client.query('UPDATE exams SET public_token = $1 WHERE id = $2', [token, examId])
       exam.public_token = token
@@ -257,18 +433,63 @@ export const sendExam = async (req, res, next) => {
     )
     const questions = questionsResult.rows
 
+    // Recipients: explicit students, whole batches, and/or everyone enrolled in
+    // the course. All requested groups are combined (and de-duplicated).
+    const hasExplicit = (Array.isArray(studentIds) && studentIds.length) ||
+      (Array.isArray(batchIds) && batchIds.length) || sendAll === true
+
     let students
-    if (Array.isArray(studentIds) && studentIds.length) {
-      const idList = studentIds.map(Number).filter(Boolean)
-      if (!idList.length) throw httpError(400, 'No valid studentIds provided')
-      const studentResult = await client.query(
-        `SELECT s.id, u.full_name, u.email
-         FROM students s
-         JOIN users u ON u.id = s.user_id
-         WHERE s.id = ANY($1::int[])`,
-        [idList]
-      )
-      students = studentResult.rows
+    if (hasExplicit) {
+      const byId = new Map()
+
+      if (Array.isArray(studentIds) && studentIds.length) {
+        const idList = studentIds.map(Number).filter(Boolean)
+        if (!idList.length) throw httpError(400, 'No valid studentIds provided')
+        const studentResult = await client.query(
+          `SELECT s.id, u.full_name, u.email
+           FROM students s
+           JOIN users u ON u.id = s.user_id
+           WHERE s.id = ANY($1::int[])`,
+          [idList]
+        )
+        for (const row of studentResult.rows) byId.set(row.id, row)
+      }
+
+      if (Array.isArray(batchIds) && batchIds.length) {
+        const batchIdList = batchIds.map(Number).filter(Boolean)
+        if (!batchIdList.length) throw httpError(400, 'No valid batchIds provided')
+        const batchCheck = await client.query(
+          'SELECT id FROM batches WHERE id = ANY($1::int[]) AND course_id = $2',
+          [batchIdList, exam.course_id]
+        )
+        if (batchCheck.rows.length !== batchIdList.length) {
+          throw httpError(400, 'One or more batches do not belong to this exam\'s course')
+        }
+        const batchStudents = await client.query(
+          `SELECT DISTINCT s.id, u.full_name, u.email
+           FROM enrollments e
+           JOIN students s ON s.id = e.student_id
+           JOIN users u ON u.id = s.user_id
+           WHERE e.course_id = $1 AND e.batch_id = ANY($2::int[])`,
+          [exam.course_id, batchIdList]
+        )
+        for (const row of batchStudents.rows) byId.set(row.id, row)
+      }
+
+      if (sendAll) {
+        const enrolled = await client.query(
+          `SELECT DISTINCT s.id, u.full_name, u.email
+           FROM enrollments e
+           JOIN students s ON s.id = e.student_id
+           JOIN users u ON u.id = s.user_id
+           WHERE e.course_id = $1 AND e.status = 'active'`,
+          [exam.course_id]
+        )
+        for (const row of enrolled.rows) byId.set(row.id, row)
+      }
+
+      students = [...byId.values()]
+      if (!students.length) throw httpError(400, 'No students matched the selected recipients')
     } else {
       students = exam.batch_id
         ? await getEligibleStudentsForBatch(exam.batch_id)
@@ -278,18 +499,20 @@ export const sendExam = async (req, res, next) => {
     let sent = 0
     let failed = 0
     const errors = []
-    const isMcq = exam.exam_type === 'mcq'
-    const takeUrl = isMcq && exam.public_token ? quizTakeUrl(exam.public_token) : null
+    const isLinkExam = ['mcq','essay'].includes(exam.exam_type)
+    const takeUrl = isLinkExam && exam.public_token ? quizTakeUrl(exam.public_token) : null
 
     for (const student of students) {
       try {
-        const accessCode = isMcq ? generateAccessCode() : null
+        const accessCode = isLinkExam ? generateAccessCode() : null
         await sendExamEmail({
           to: student.email,
           studentName: student.full_name,
           courseTitle: exam.course_title,
           examTitle: exam.title,
           dueDate: exam.due_date,
+          openAt: exam.open_at,
+          closeAt: exam.close_at,
           questions,
           examType: exam.exam_type,
           quizUrl: takeUrl,
@@ -327,6 +550,8 @@ export const getStudentExams = async (req, res, next) => {
       `SELECT d.id AS delivery_id,
               d.delivered_at,
               d.access_code,
+              d.started_at,
+              d.unlocked_at,
               ex.id AS exam_id,
               ex.title,
               ex.description,
@@ -366,7 +591,7 @@ export const getStudentExams = async (req, res, next) => {
         ...row,
         submission_score:
           row.exam_type === 'mcq' && !released ? null : row.submission_score,
-        quiz_url: row.exam_type === 'mcq' && row.public_token ? quizTakeUrl(row.public_token) : null,
+        quiz_url: ['mcq','essay'].includes(row.exam_type) && row.public_token ? quizTakeUrl(row.public_token) : null,
       }
     })
 
@@ -394,26 +619,28 @@ export const deleteExam = async (req, res, next) => {
 export const getPublicQuiz = async (req, res, next) => {
   try {
     const { token } = req.params
-    if (!token) throw httpError(400, 'Quiz token is required')
+    if (!token) throw httpError(400, 'Exam token is required')
 
     const examResult = await query(
       `SELECT ex.id, ex.title, ex.description, ex.due_date, ex.exam_type, ex.public_token, ex.duration_minutes,
+              ex.open_at, ex.close_at,
               c.title AS course_title
        FROM exams ex
        JOIN courses c ON c.id = ex.course_id
-       WHERE ex.public_token = $1 AND ex.exam_type = 'mcq'`,
+       WHERE ex.public_token = $1 AND ex.exam_type IN ('mcq','essay')`,
       [token]
     )
-    if (!examResult.rows.length) throw httpError(404, 'Quiz not found')
+    if (!examResult.rows.length) throw httpError(404, 'Exam not found')
     const exam = examResult.rows[0]
 
-    // Do NOT leak correct answers or options until unlocked with access code
+    // Do NOT leak questions/answers until unlocked with access code
     res.json({
       id: exam.id,
       title: exam.title,
       description: exam.description,
       due_date: exam.due_date,
       duration_minutes: exam.duration_minutes,
+      exam_type: exam.exam_type,
       course_title: exam.course_title,
       locked: true,
     })
@@ -430,26 +657,23 @@ export const unlockPublicQuiz = async (req, res, next) => {
 
     const examResult = await query(
       `SELECT ex.id, ex.title, ex.description, ex.due_date, ex.exam_type, ex.public_token, ex.duration_minutes,
+              ex.open_at, ex.close_at,
               c.title AS course_title
        FROM exams ex
        JOIN courses c ON c.id = ex.course_id
-       WHERE ex.public_token = $1 AND ex.exam_type = 'mcq'`,
+       WHERE ex.public_token = $1 AND ex.exam_type IN ('mcq','essay')`,
       [token]
     )
     if (!examResult.rows.length) throw httpError(404, 'Quiz not found')
     const exam = examResult.rows[0]
 
     const now = new Date()
-    if (exam.open_at && now < new Date(exam.open_at)) {
-      throw httpError(403, 'This exam is not open yet')
-    }
-    if (exam.close_at && now > new Date(exam.close_at)) {
-      throw httpError(403, 'This exam is now closed')
-    }
+    const windowErr = examWindowError(exam, now)
+    if (windowErr) throw windowErr
 
     const deliveryResult = await query(
-      `SELECT d.id AS delivery_id, d.student_id, d.access_code, d.unlocked_at,
-              u.full_name AS student_name, u.email AS student_email
+      `SELECT d.id AS delivery_id, d.student_id, d.access_code, d.unlocked_at, d.started_at, d.draft_answers, d.draft_saved_at,
+              u.full_name AS student_name, u.email AS student_email, s.profile_image_url
        FROM exam_deliveries d
        JOIN students s ON s.id = d.student_id
        JOIN users u ON u.id = s.user_id
@@ -459,24 +683,42 @@ export const unlockPublicQuiz = async (req, res, next) => {
     if (!deliveryResult.rows.length) throw httpError(403, 'Invalid access code')
     const delivery = deliveryResult.rows[0]
 
-    // Anchor the timer on first unlock — every later unlock resumes the same countdown
-    let unlockedAt = delivery.unlocked_at
-    if (!unlockedAt) {
-      const started = await query(
-        `UPDATE exam_deliveries SET unlocked_at = NOW() WHERE id = $1 RETURNING unlocked_at`,
-        [delivery.delivery_id]
-      )
-      unlockedAt = started.rows[0].unlocked_at
-    }
+    // Timer is anchored when the student clicks "Start Exam" (see startPublicExam).
+    // until then, the full duration is offered so they can review before starting.
+    const startedAt = getAttemptStart(delivery)
 
     // Server-computed remaining time (authoritative; duration_minutes = null → untimed)
-    let remainingSeconds = null
-    if (exam.duration_minutes && exam.duration_minutes > 0) {
-      const elapsed = Math.max(0, Math.floor((now - new Date(unlockedAt)) / 1000))
-      remainingSeconds = exam.duration_minutes * 60 - elapsed
-      if (remainingSeconds <= 0) {
-        throw httpError(403, 'Exam time has expired. Contact your lecturer to reset your access.')
+    const remainingSeconds = remainingSecondsFor(exam, startedAt, now)
+    if (remainingSeconds !== null && remainingSeconds <= 0) {
+      // Auto-submit saved draft when student returns after expiry (offline-at-timeout case)
+      const existingSub = await query(`SELECT id FROM exam_submissions WHERE exam_id = $1 AND student_id = $2`, [exam.id, delivery.student_id])
+      if (!existingSub.rows.length) {
+        const qRes = await query(
+          exam.exam_type === 'mcq'
+            ? `SELECT id, correct_answer FROM exam_questions WHERE exam_id=$1 ORDER BY order_index ASC`
+            : `SELECT id FROM exam_questions WHERE exam_id=$1 ORDER BY order_index ASC`,
+          [exam.id]
+        )
+        const questions = qRes.rows
+        const finalAnswers = (delivery.draft_answers && typeof delivery.draft_answers === 'object') ? delivery.draft_answers : {}
+        let normalizedAnswers = {}
+        let score = null, correctCount = null, total = questions.length, status = exam.exam_type === 'mcq' ? 'submitted' : 'pending_marking'
+        if (exam.exam_type === 'mcq') {
+          const scored = scoreMcq(questions, finalAnswers)
+          normalizedAnswers = scored.normalizedAnswers; score = scored.score; correctCount = scored.correctCount; total = scored.total
+        } else {
+          normalizedAnswers = normalizeEssayAnswers(questions, finalAnswers)
+          status = 'pending_marking'
+        }
+        const ins = await query(
+          `INSERT INTO exam_submissions (exam_id, student_id, delivery_id, answers, score, total_questions, correct_count, submitted_at, status)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,NOW(),$8) ON CONFLICT (exam_id, student_id) DO NOTHING RETURNING id, submitted_at`,
+          [exam.id, delivery.student_id, delivery.delivery_id, JSON.stringify(normalizedAnswers), score, total, correctCount, status]
+        )
+        await query(`UPDATE exam_deliveries SET draft_answers=$1, draft_saved_at=NOW() WHERE id=$2`, [JSON.stringify(normalizedAnswers), delivery.delivery_id])
+        if (ins.rows.length && exam.exam_type === 'mcq') await upsertMcqResult(query, exam, delivery.student_id, score, now)
       }
+      return res.status(403).json({ message: 'Exam time has expired. Your saved answers were submitted automatically.', auto_submitted: true })
     }
 
     const existing = await query(
@@ -486,8 +728,11 @@ export const unlockPublicQuiz = async (req, res, next) => {
     )
 
     const questionsResult = await query(
-      `SELECT id, question_text, order_index, options
-       FROM exam_questions WHERE exam_id = $1 ORDER BY order_index ASC`,
+      exam.exam_type === 'mcq'
+        ? `SELECT id, question_text, order_index, options
+           FROM exam_questions WHERE exam_id = $1 ORDER BY order_index ASC`
+        : `SELECT id, question_text, order_index
+           FROM exam_questions WHERE exam_id = $1 ORDER BY order_index ASC`,
       [exam.id]
     )
 
@@ -496,8 +741,11 @@ export const unlockPublicQuiz = async (req, res, next) => {
       id: q.id,
       question_text: q.question_text,
       order_index: q.order_index,
-      options: q.options || [],
+      options: exam.exam_type === 'mcq' ? (q.options || []) : undefined,
     }))
+
+    const draftRes = await query(`SELECT draft_answers, draft_saved_at FROM exam_deliveries WHERE id = $1`, [delivery.delivery_id])
+    const draftRow = draftRes.rows[0] || {}
 
     res.json({
       id: exam.id,
@@ -506,11 +754,16 @@ export const unlockPublicQuiz = async (req, res, next) => {
       due_date: exam.due_date,
       duration_minutes: exam.duration_minutes,
       remaining_seconds: remainingSeconds,
+      started_at: startedAt,
+      exam_type: exam.exam_type,
       course_title: exam.course_title,
       student_name: delivery.student_name,
+      student_profile_image_url: delivery.profile_image_url || null,
       delivery_id: delivery.delivery_id,
       already_submitted: existing.rows.length > 0,
       submission: existing.rows[0] || null,
+      draft_answers: draftRow.draft_answers || {},
+      draft_saved_at: draftRow.draft_saved_at || null,
       questions,
     })
   } catch (error) {
@@ -518,104 +771,248 @@ export const unlockPublicQuiz = async (req, res, next) => {
   }
 }
 
-export const submitPublicQuiz = async (req, res, next) => {
-  const client = await pool.connect()
+const examWindowError = (exam, now = new Date()) => {
+  if (exam.open_at && now < new Date(exam.open_at)) return httpError(403, 'This exam is not open yet')
+  if (exam.close_at && now > new Date(exam.close_at)) return httpError(403, 'This exam is now closed')
+  return null
+}
+
+const getAttemptStart = (delivery) => delivery?.started_at || delivery?.unlocked_at || null
+
+const remainingSecondsFor = (exam, startedAt, now = new Date()) => {
+  if (!exam.duration_minutes || exam.duration_minutes <= 0) return null
+  if (!startedAt) return exam.duration_minutes * 60
+  const elapsed = Math.max(0, Math.floor((now - new Date(startedAt)) / 1000))
+  return exam.duration_minutes * 60 - elapsed
+}
+
+const isTimedOut = (exam, startedAt, now = new Date(), graceSeconds = 30) => {
+  if (!exam.duration_minutes || exam.duration_minutes <= 0 || !startedAt) return false
+  const elapsed = (now - new Date(startedAt)) / 1000
+  return elapsed > exam.duration_minutes * 60 + graceSeconds
+}
+
+const ensureDeliveryStarted = async (db, deliveryId, startedAt) => {
+  if (startedAt) return startedAt
+  const r = await db.query(
+    `UPDATE exam_deliveries SET started_at = NOW(), unlocked_at = COALESCE(unlocked_at, NOW()) WHERE id = $1 RETURNING started_at`,
+    [deliveryId]
+  )
+  return r.rows[0]?.started_at || new Date().toISOString()
+}
+
+const scoreMcq = (questions, answers) => {
+  let correctCount = 0
+  const normalizedAnswers = {}
+  for (const q of questions) {
+    const chosen = String(answers[q.id] ?? answers[String(q.id)] ?? '').toUpperCase().trim()
+    normalizedAnswers[String(q.id)] = chosen
+    if (chosen && chosen === String(q.correct_answer || '').toUpperCase()) correctCount++
+  }
+  const total = questions.length
+  const score = total ? Math.round((correctCount / total) * 10000) / 100 : 0
+  return { normalizedAnswers, correctCount, total, score }
+}
+
+const upsertMcqResult = async (db, exam, studentId, score, now = new Date()) => {
+  const mcqReleased = !exam.results_release_at || new Date(exam.results_release_at) <= now
+  try {
+    await db.query(
+      `INSERT INTO results (course_id, batch_id, student_id, result_type, score, status, published, uploaded_by, exam_id)
+       SELECT e.course_id, e.batch_id, $2, 'Exam', $3, (CASE WHEN $3 >= 50 THEN 'Pass' ELSE 'Fail' END), $4, e.created_by, e.id
+       FROM exams e WHERE e.id = $1
+       ON CONFLICT (course_id, student_id, result_type)
+       DO UPDATE SET score = EXCLUDED.score, status = EXCLUDED.status,
+                     published = EXCLUDED.published, exam_id = EXCLUDED.exam_id`,
+      [exam.id, studentId, score, mcqReleased]
+    )
+  } catch (err) {
+    console.error('MCQ result upsert failed:', err.message)
+  }
+}
+
+// Start a public quiz: anchors the timer on first start (later starts resume
+// the same countdown). Requires the access code, exactly like unlock/submit.
+export const startPublicExam = async (req, res, next) => {
   try {
     const { token } = req.params
     const accessCode = String(req.body?.accessCode || req.body?.access_code || '').trim().toUpperCase()
-    const answers = req.body?.answers || {}
-
     if (!token || !accessCode) throw httpError(400, 'Access code is required')
-    if (!answers || typeof answers !== 'object') throw httpError(400, 'Answers are required')
 
-    const examResult = await client.query(
-      `SELECT ex.id, ex.title, ex.due_date, ex.exam_type, ex.duration_minutes,
-              ex.course_id, ex.batch_id, ex.results_release_at
-       FROM exams ex
-       WHERE ex.public_token = $1 AND ex.exam_type = 'mcq'`,
+    const examResult = await query(
+      `SELECT id, title, exam_type, duration_minutes, open_at, close_at
+       FROM exams
+       WHERE public_token = $1 AND exam_type IN ('mcq','essay')`,
       [token]
     )
     if (!examResult.rows.length) throw httpError(404, 'Quiz not found')
     const exam = examResult.rows[0]
 
     const now = new Date()
-    if (exam.open_at && now < new Date(exam.open_at)) {
-      throw httpError(403, 'This exam is not open yet')
-    }
-    if (exam.close_at && now > new Date(exam.close_at)) {
-      throw httpError(403, 'This exam is now closed')
-    }
+    const windowErr = examWindowError(exam, now)
+    if (windowErr) throw windowErr
 
-    // Enforce the timer server-side (30s grace for upload latency).
-    // No unlocked_at / no duration → untimed, always allow.
-    if (exam.duration_minutes > 0 && delivery.unlocked_at) {
-      const elapsed = (now - new Date(delivery.unlocked_at)) / 1000
-      if (elapsed > exam.duration_minutes * 60 + 30) {
-        throw httpError(403, 'Exam time has expired — your submission was not accepted. Contact your lecturer.')
-      }
-    }
+    const deliveryResult = await query(
+      `SELECT id AS delivery_id, access_code, started_at, unlocked_at
+       FROM exam_deliveries
+       WHERE exam_id = $1 AND UPPER(access_code) = $2`,
+      [exam.id, accessCode]
+    )
+    if (!deliveryResult.rows.length) throw httpError(403, 'Invalid access code')
+    const delivery = deliveryResult.rows[0]
 
-    // Record the course result immediately, gated by the optional release date.
-    // If no release date is set, the result publishes at submission time.
-    const mcqReleased = !exam.results_release_at || new Date(exam.results_release_at) <= now
-    try {
-      await client.query(
-        `INSERT INTO results (course_id, batch_id, student_id, result_type, score, status, published, uploaded_by, exam_id)
-         SELECT e.course_id, e.batch_id, $2, 'Exam', $3, (CASE WHEN $3 >= 50 THEN 'Pass' ELSE 'Fail' END), $4, e.created_by, e.id
-         FROM exams e WHERE e.id = $1
-         ON CONFLICT (course_id, student_id, result_type)
-         DO UPDATE SET score = EXCLUDED.score, status = EXCLUDED.status,
-                       published = EXCLUDED.published, exam_id = EXCLUDED.exam_id`,
-        [exam.id, delivery.student_id, score, mcqReleased]
+    // Anchor the timer on first start — every later start resumes the same countdown
+    let startedAt = getAttemptStart(delivery)
+    if (!startedAt) {
+      const started = await query(
+        `UPDATE exam_deliveries SET started_at = NOW(), unlocked_at = COALESCE(unlocked_at, NOW()) WHERE id = $1 RETURNING started_at`,
+        [delivery.delivery_id]
       )
-    } catch (resultErr) {
-      // Result recording must never block the quiz submission itself
-      console.error('MCQ result upsert failed:', resultErr.message)
+      startedAt = started.rows[0].started_at
+    }
+
+    const remainingSeconds = remainingSecondsFor(exam, startedAt, now)
+    res.json({ started_at: startedAt, remaining_seconds: remainingSeconds })
+  } catch (error) {
+    next(error)
+  }
+}
+
+export const savePublicExamDraft = async (req, res, next) => {
+  try {
+    const { token } = req.params
+    const accessCode = String(req.body?.accessCode || req.body?.access_code || '').trim().toUpperCase()
+    const answers = req.body?.answers && typeof req.body.answers === 'object' ? req.body.answers : {}
+    if (!token || !accessCode) throw httpError(400, 'Access code is required')
+
+    const examResult = await query(
+      `SELECT ex.id, ex.exam_type, ex.duration_minutes, ex.open_at, ex.close_at
+       FROM exams ex WHERE ex.public_token = $1 AND ex.exam_type IN ('mcq','essay')`, [token])
+    if (!examResult.rows.length) throw httpError(404, 'Exam not found')
+    const exam = examResult.rows[0]
+    const windowErr = examWindowError(exam, new Date())
+    if (windowErr) throw windowErr
+
+    const deliveryResult = await query(
+      `SELECT d.id, d.student_id, d.started_at, d.unlocked_at
+       FROM exam_deliveries d WHERE d.exam_id = $1 AND UPPER(d.access_code) = $2`,
+      [exam.id, accessCode])
+    if (!deliveryResult.rows.length) throw httpError(403, 'Invalid access code')
+    const delivery = deliveryResult.rows[0]
+
+    const existing = await query(`SELECT id FROM exam_submissions WHERE exam_id = $1 AND student_id = $2`, [exam.id, delivery.student_id])
+    if (existing.rows.length) return res.json({ saved: false, already_submitted: true })
+
+    const startedAt = getAttemptStart(delivery) || await ensureDeliveryStarted(query, delivery.id, null)
+    if (isTimedOut(exam, startedAt, new Date(), 30)) return res.status(403).json({ message: 'Exam time has expired' })
+
+    await query(`UPDATE exam_deliveries SET draft_answers=$1, draft_saved_at=NOW() WHERE id=$2`, [JSON.stringify(answers), delivery.id])
+    res.json({ saved: true, draft_saved_at: new Date().toISOString() })
+  } catch (error) { next(error) }
+}
+export const submitPublicQuiz = async (req, res, next) => {
+  const client = await pool.connect()
+  try {
+    const { token } = req.params
+    const accessCode = String(req.body?.accessCode || req.body?.access_code || '').trim().toUpperCase()
+    const answers = req.body?.answers && typeof req.body.answers === 'object' ? req.body.answers : {}
+    const auto = Boolean(req.body?.auto)
+
+    if (!token || !accessCode) throw httpError(400, 'Access code is required')
+
+    const examResult = await client.query(
+      `SELECT ex.id, ex.title, ex.due_date, ex.exam_type, ex.duration_minutes,
+              ex.course_id, ex.batch_id, ex.results_release_at, ex.open_at, ex.close_at
+       FROM exams ex
+       WHERE ex.public_token = $1 AND ex.exam_type IN ('mcq','essay')`,
+      [token]
+    )
+    if (!examResult.rows.length) throw httpError(404, 'Exam not found')
+    const exam = examResult.rows[0]
+
+    const now = new Date()
+    const windowErr = examWindowError(exam, now)
+    if (windowErr) throw windowErr
+
+    const deliveryResult = await client.query(
+      `SELECT d.id AS delivery_id, d.student_id, d.started_at, d.unlocked_at, d.draft_answers
+       FROM exam_deliveries d
+       WHERE d.exam_id = $1 AND UPPER(d.access_code) = $2`,
+      [exam.id, accessCode]
+    )
+    if (!deliveryResult.rows.length) throw httpError(403, 'Invalid access code')
+    const delivery = deliveryResult.rows[0]
+    const startedAt = getAttemptStart(delivery)
+    const timedOut = isTimedOut(exam, startedAt, now, 30)
+    if (timedOut && !auto) {
+      // allow finalization as auto-submitted using saved draft below
     }
 
     const existing = await client.query(
-      `SELECT id FROM exam_submissions WHERE exam_id = $1 AND student_id = $2`,
+      `SELECT id, score, total_questions, correct_count, submitted_at FROM exam_submissions WHERE exam_id = $1 AND student_id = $2`,
       [exam.id, delivery.student_id]
     )
     if (existing.rows.length) {
-      throw httpError(400, 'You have already submitted this quiz')
+      return res.status(200).json({
+        message: 'You have already submitted this exam.',
+        submission_id: existing.rows[0].id,
+        submitted_at: existing.rows[0].submitted_at,
+        already_submitted: true,
+      })
     }
 
-    const questionsResult = await client.query(
-      `SELECT id, correct_answer FROM exam_questions WHERE exam_id = $1 ORDER BY order_index ASC`,
+    const qRes = await client.query(
+      exam.exam_type === 'mcq'
+        ? `SELECT id, correct_answer FROM exam_questions WHERE exam_id = $1 ORDER BY order_index ASC`
+        : `SELECT id FROM exam_questions WHERE exam_id = $1 ORDER BY order_index ASC`,
       [exam.id]
     )
-    const questions = questionsResult.rows
-    if (!questions.length) throw httpError(400, 'This quiz has no questions')
+    const questions = qRes.rows
+    if (!questions.length) throw httpError(400, 'This exam has no questions')
 
-    let correctCount = 0
-    const normalizedAnswers = {}
-    for (const q of questions) {
-      const chosen = String(answers[q.id] ?? answers[String(q.id)] ?? '').toUpperCase().trim()
-      normalizedAnswers[String(q.id)] = chosen
-      if (chosen && chosen === String(q.correct_answer || '').toUpperCase()) {
-        correctCount++
-      }
+    const finalAnswers = (Object.keys(answers).length ? answers : (delivery.draft_answers || {}))
+    let normalizedAnswers = {}
+    let score = null
+    let correctCount = null
+    let total = questions.length
+    let status = exam.exam_type === 'mcq' ? ((auto || timedOut) ? 'submitted' : 'submitted') : 'pending_marking'
+    if (exam.exam_type === 'mcq') {
+      const scored = scoreMcq(questions, finalAnswers)
+      normalizedAnswers = scored.normalizedAnswers; score = scored.score; correctCount = scored.correctCount; total = scored.total
+    } else {
+      normalizedAnswers = normalizeEssayAnswers(questions, finalAnswers)
+      status = 'pending_marking'
     }
-
-    const total = questions.length
-    const score = Math.round((correctCount / total) * 10000) / 100
 
     await client.query('BEGIN')
     const insert = await client.query(
       `INSERT INTO exam_submissions
-         (exam_id, student_id, delivery_id, answers, score, total_questions, correct_count, submitted_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+         (exam_id, student_id, delivery_id, answers, score, total_questions, correct_count, submitted_at, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), $8)
+       ON CONFLICT (exam_id, student_id) DO NOTHING
        RETURNING id, score, total_questions, correct_count, submitted_at`,
-      [exam.id, delivery.student_id, delivery.delivery_id, JSON.stringify(normalizedAnswers), score, total, correctCount]
+      [exam.id, delivery.student_id, delivery.delivery_id, JSON.stringify(normalizedAnswers), score, total, correctCount, status]
     )
+    await client.query(`UPDATE exam_deliveries SET draft_answers=$1, draft_saved_at=NOW() WHERE id=$2`, [JSON.stringify(normalizedAnswers), delivery.delivery_id])
     await client.query('COMMIT')
 
-    // Do not reveal score details beyond confirmation — results mailed later by lecturer
+    if (!insert.rows.length) {
+      const again = await query(`SELECT id, submitted_at FROM exam_submissions WHERE exam_id = $1 AND student_id = $2`, [exam.id, delivery.student_id])
+      return res.status(200).json({
+        message: 'You have already submitted this exam.',
+        submission_id: again.rows[0]?.id,
+        submitted_at: again.rows[0]?.submitted_at,
+        already_submitted: true,
+      })
+    }
+
+    if (exam.exam_type === 'mcq') await upsertMcqResult(client, exam, delivery.student_id, score, now)
+
     res.status(201).json({
-      message: 'Quiz submitted successfully. Your result will be sent when the lecturer releases it.',
+      message: auto || timedOut ? 'Time is up. Your saved answers were submitted.' : 'Exam submitted successfully. Your result will be sent when the lecturer releases it.',
       submission_id: insert.rows[0].id,
       submitted_at: insert.rows[0].submitted_at,
+      auto_submitted: auto || timedOut,
     })
   } catch (error) {
     await client.query('ROLLBACK')
@@ -652,7 +1049,7 @@ export const listExamSubmissions = async (req, res, next) => {
       `SELECT es.*,
               u.full_name AS student_name,
               u.email AS student_email,
-              s.matric_number
+              s.matric_no
        FROM exam_submissions es
        JOIN students s ON s.id = es.student_id
        JOIN users u ON u.id = s.user_id
@@ -743,6 +1140,250 @@ export const sendExamResults = async (req, res, next) => {
     next(error)
   }
 }
+
+
+
+const getStudentForUser = async (db, userId) => {
+  const r = await db.query('SELECT id FROM students WHERE user_id = $1', [userId]);
+  return r.rows[0] || null;
+};
+
+const assertExamEligibility = async (db, exam, studentId) => {
+  const enrollmentResult = await db.query(
+    `SELECT id FROM enrollments
+     WHERE course_id = $1 AND student_id = $2 AND status IN ('active', 'completed', 'failed')
+     LIMIT 1`,
+    [exam.course_id, studentId]
+  );
+  if (!enrollmentResult.rows.length) throw httpError(403, 'You are not eligible to take this exam');
+  const attendanceResult = await db.query(
+    `SELECT COUNT(*)::int AS attendance_count
+     FROM attendance_records ar
+     JOIN attendance_sessions sa ON sa.id = ar.session_id
+     WHERE sa.course_id = $1
+       AND ($2::int IS NULL OR sa.batch_id = $2)
+       AND ar.student_id = $3`,
+    [exam.course_id, exam.batch_id, studentId]
+  );
+  const attendanceCount = attendanceResult.rows[0].attendance_count;
+  const minRequired = Number(exam.min_attendance_required || 0);
+  if (attendanceCount < minRequired) throw httpError(403, 'You are not eligible to take this exam');
+};
+
+const getOrCreateDelivery = async (db, examId, studentId) => {
+  const ins = await db.query(
+    `INSERT INTO exam_deliveries (exam_id, student_id, delivered_at, email_sent)
+     VALUES ($1, $2, NOW(), FALSE)
+     ON CONFLICT (exam_id, student_id) DO UPDATE SET exam_id = EXCLUDED.exam_id
+     RETURNING id, started_at, unlocked_at, draft_answers, draft_saved_at`,
+    [examId, studentId]
+  );
+  return ins.rows[0];
+};
+
+const normalizeEssayAnswers = (questions, answers) => {
+  const out = {};
+  for (const q of questions) {
+    out[String(q.id)] = String(answers[q.id] ?? answers[String(q.id)] ?? '').trim();
+  }
+  return out;
+};
+
+const buildTakePayload = async (db, exam, student, delivery, submission) => {
+  const now = new Date();
+  const startedAt = getAttemptStart(delivery);
+  const remainingSeconds = remainingSecondsFor(exam, startedAt, now);
+  const qRes = await db.query(
+    exam.exam_type === 'mcq'
+      ? `SELECT id, question_text, order_index, options FROM exam_questions WHERE exam_id = $1 ORDER BY order_index ASC`
+      : `SELECT id, question_text, order_index FROM exam_questions WHERE exam_id = $1 ORDER BY order_index ASC`,
+    [exam.id]
+  );
+  const questions = qRes.rows.map((q) => ({
+    id: q.id,
+    question_text: q.question_text,
+    order_index: q.order_index,
+    options: exam.exam_type === 'mcq' ? (q.options || []) : undefined,
+  }));
+  return {
+    exam: { id: exam.id, title: exam.title, description: exam.description, due_date: exam.due_date, exam_type: exam.exam_type, duration_minutes: exam.duration_minutes, course_title: exam.course_title },
+    student: { id: student.id, full_name: student.full_name || student.student_name, email: student.email || student.student_email, matric_no: student.matric_no || null, profile_image_url: student.profile_image_url || null },
+    started_at: startedAt,
+    remaining_seconds: remainingSeconds,
+    duration_minutes: exam.duration_minutes,
+    draft_answers: delivery?.draft_answers || {},
+    draft_saved_at: delivery?.draft_saved_at || null,
+    already_submitted: !!submission,
+    submission: submission || null,
+    questions,
+  };
+};
+
+export const getStudentExamTake = async (req, res, next) => {
+  try {
+    const examId = Number(req.params.examId);
+    if (!examId) throw httpError(400, 'Valid examId is required');
+    const student = await getStudentForUser(query, req.user.userId);
+    if (!student) throw httpError(404, 'Student profile not found');
+    const examRes = await query(
+      `SELECT ex.*, c.title AS course_title, c.min_attendance_required
+       FROM exams ex JOIN courses c ON c.id = ex.course_id WHERE ex.id = $1`, [examId]);
+    if (!examRes.rows.length) throw httpError(404, 'Exam not found');
+    const exam = examRes.rows[0];
+    if (!['mcq','essay'].includes(exam.exam_type)) throw httpError(400, 'This exam type is not taken in this interface');
+    const windowErr = examWindowError(exam, new Date());
+    if (windowErr) throw windowErr;
+    await assertExamEligibility(query, exam, student.id);
+
+    const subRes = await query(
+      `SELECT id, score, total_questions, correct_count, submitted_at, status, answers, feedback_text
+       FROM exam_submissions WHERE exam_id = $1 AND student_id = $2`, [examId, student.id]);
+    const submission = subRes.rows[0] || null;
+
+    // ensure delivery exists (credential flow may not have been emailed)
+    let delivery = (await query(`SELECT id, started_at, unlocked_at, draft_answers, draft_saved_at FROM exam_deliveries WHERE exam_id=$1 AND student_id=$2`, [examId, student.id])).rows[0];
+    if (!delivery) delivery = await getOrCreateDelivery(query, examId, student.id);
+
+    const studentInfo = (await query(`SELECT s.id, u.full_name, u.email, s.matric_no, s.profile_image_url FROM students s JOIN users u ON u.id=s.user_id WHERE s.id=$1`, [student.id])).rows[0];
+    let startedAt = getAttemptStart(delivery);
+
+    // If already started, handle expiry auto-submit on resume
+    if (!submission && startedAt) {
+      const rem = remainingSecondsFor(exam, startedAt, new Date());
+      if (rem !== null && rem <= 0) {
+        const draft = delivery.draft_answers || {};
+        return await finalizeStudentExam(req, res, next, { exam, student, delivery, answers: draft, auto: true });
+      }
+    }
+
+    const payload = await buildTakePayload(query, exam, studentInfo, delivery, submission);
+    payload.needs_confirmation = !submission && !startedAt;
+    res.json(payload);
+  } catch (error) { next(error); }
+};
+
+export const startStudentExamTake = async (req, res, next) => {
+  try {
+    const examId = Number(req.params.examId);
+    if (!examId) throw httpError(400, 'Valid examId is required');
+    const student = await getStudentForUser(query, req.user.userId);
+    if (!student) throw httpError(404, 'Student profile not found');
+    const examRes = await query(`SELECT ex.*, c.title AS course_title, c.min_attendance_required FROM exams ex JOIN courses c ON c.id=ex.course_id WHERE ex.id=$1`, [examId]);
+    if (!examRes.rows.length) throw httpError(404, 'Exam not found');
+    const exam = examRes.rows[0];
+    if (!['mcq','essay'].includes(exam.exam_type)) throw httpError(400, 'This exam type is not taken in this interface');
+    await assertExamEligibility(query, exam, student.id);
+    const sub = await query('SELECT id FROM exam_submissions WHERE exam_id=$1 AND student_id=$2', [examId, student.id]);
+    if (sub.rows.length) return res.json({ already_submitted: true });
+    const delivery = (await query(`SELECT id, started_at, unlocked_at, draft_answers, draft_saved_at FROM exam_deliveries WHERE exam_id=$1 AND student_id=$2`, [examId, student.id])).rows[0]
+      || await getOrCreateDelivery(query, examId, student.id);
+    const startedAt = getAttemptStart(delivery) || await ensureDeliveryStarted(query, delivery.id, null);
+    res.json({ started_at: startedAt, remaining_seconds: remainingSecondsFor(exam, startedAt, new Date()) });
+  } catch (error) { next(error); }
+};
+
+export const saveStudentExamDraft = async (req, res, next) => {
+  try {
+    const examId = Number(req.params.examId);
+    if (!examId) throw httpError(400, 'Valid examId is required');
+    const student = await getStudentForUser(query, req.user.userId);
+    if (!student) throw httpError(404, 'Student profile not found');
+    const answers = req.body?.answers && typeof req.body.answers === 'object' ? req.body.answers : {};
+    const examRes = await query(`SELECT ex.*, c.min_attendance_required FROM exams ex JOIN courses c ON c.id=ex.course_id WHERE ex.id=$1`, [examId]);
+    if (!examRes.rows.length) throw httpError(404, 'Exam not found');
+    const exam = examRes.rows[0];
+    if (!['mcq','essay'].includes(exam.exam_type)) throw httpError(400, 'This exam type is not taken in this interface');
+    await assertExamEligibility(query, exam, student.id);
+    const sub = await query('SELECT id FROM exam_submissions WHERE exam_id=$1 AND student_id=$2', [examId, student.id]);
+    if (sub.rows.length) return res.json({ saved: false, already_submitted: true });
+    const delivery = (await query(`SELECT id, started_at, unlocked_at FROM exam_deliveries WHERE exam_id=$1 AND student_id=$2`, [examId, student.id])).rows[0]
+      || await getOrCreateDelivery(query, examId, student.id);
+    const startedAt = getAttemptStart(delivery) || await ensureDeliveryStarted(query, delivery.id, null);
+    if (isTimedOut(exam, startedAt, new Date(), 30)) return res.status(403).json({ message: 'Exam time has expired' });
+    await query(`UPDATE exam_deliveries SET draft_answers=$1, draft_saved_at=NOW() WHERE exam_id=$2 AND student_id=$3`, [JSON.stringify(answers), examId, student.id]);
+    res.json({ saved: true, draft_saved_at: new Date().toISOString() });
+  } catch (error) { next(error); }
+};
+
+async function finalizeStudentExam(req, res, next, opts = {}) {
+  const client = await pool.connect();
+  try {
+    const examId = opts.exam?.id || Number(req.params.examId);
+    const auto = !!opts.auto;
+    const student = opts.student || await getStudentForUser(client, req.user.userId);
+    if (!student) throw httpError(404, 'Student profile not found');
+    const exam = opts.exam || (await client.query(`SELECT ex.*, c.title AS course_title, c.min_attendance_required FROM exams ex JOIN courses c ON c.id=ex.course_id WHERE ex.id=$1`, [examId])).rows[0];
+    if (!exam) throw httpError(404, 'Exam not found');
+    if (!['mcq','essay'].includes(exam.exam_type)) throw httpError(400, 'This exam type is not taken in this interface');
+    const answers = (opts.answers && typeof opts.answers === 'object') ? opts.answers : (req.body?.answers && typeof req.body.answers === 'object' ? req.body.answers : {});
+
+    const existing = await client.query(`SELECT id, submitted_at, status, score FROM exam_submissions WHERE exam_id=$1 AND student_id=$2`, [exam.id, student.id]);
+    if (existing.rows.length) {
+      return res.status(200).json({ message: 'Already submitted', submission_id: existing.rows[0].id, submitted_at: existing.rows[0].submitted_at, already_submitted: true });
+    }
+
+    const delivery = opts.delivery || (await client.query(`SELECT id, started_at, unlocked_at, draft_answers FROM exam_deliveries WHERE exam_id=$1 AND student_id=$2`, [exam.id, student.id])).rows[0] || await getOrCreateDelivery(client, exam.id, student.id);
+    const startedAt = getAttemptStart(delivery) || await ensureDeliveryStarted(client, delivery.id, null);
+    const now = new Date();
+    const timedOut = isTimedOut(exam, startedAt, now, 30);
+    if (timedOut && !auto) {
+      // if client is late but we have draft, accept as auto-submitted
+    }
+
+    const qRes = await client.query(
+      exam.exam_type === 'mcq'
+        ? `SELECT id, correct_answer FROM exam_questions WHERE exam_id=$1 ORDER BY order_index ASC`
+        : `SELECT id FROM exam_questions WHERE exam_id=$1 ORDER BY order_index ASC`,
+      [exam.id]
+    );
+    const questions = qRes.rows;
+    if (!questions.length) throw httpError(400, 'This exam has no questions');
+
+    let normalizedAnswers = {};
+    let score = null; let correctCount = null; let total = questions.length;
+    let status = exam.exam_type === 'mcq' ? (auto || timedOut ? 'auto_submitted' : 'submitted') : 'pending_marking';
+    if (exam.exam_type === 'mcq') {
+      const scored = scoreMcq(questions, answers);
+      normalizedAnswers = scored.normalizedAnswers; score = scored.score; correctCount = scored.correctCount; total = scored.total;
+    } else {
+      normalizedAnswers = normalizeEssayAnswers(questions, answers);
+      // essay: keep pending_marking; mark auto_submitted via status only if timed out
+      status = (auto || timedOut) ? 'pending_marking' : 'pending_marking';
+    }
+
+    await client.query('BEGIN');
+    const ins = await client.query(
+      `INSERT INTO exam_submissions (exam_id, student_id, delivery_id, answers, score, total_questions, correct_count, submitted_at, status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,NOW(),$8)
+       ON CONFLICT (exam_id, student_id) DO NOTHING
+       RETURNING id, submitted_at`,
+      [exam.id, student.id, delivery.id, JSON.stringify(normalizedAnswers), score, total, correctCount, status]
+    );
+    await client.query(`UPDATE exam_deliveries SET draft_answers=$1, draft_saved_at=NOW() WHERE id=$2`, [JSON.stringify(normalizedAnswers), delivery.id]);
+    await client.query('COMMIT');
+
+    if (!ins.rows.length) {
+      const again = await query(`SELECT id, submitted_at FROM exam_submissions WHERE exam_id=$1 AND student_id=$2`, [exam.id, student.id]);
+      return res.status(200).json({ message: 'Already submitted', submission_id: again.rows[0]?.id, submitted_at: again.rows[0]?.submitted_at, already_submitted: true });
+    }
+
+    if (exam.exam_type === 'mcq') await upsertMcqResult(client, exam, student.id, score, now);
+
+    return res.status(201).json({
+      message: auto || timedOut ? 'Time is up. Your saved answers were submitted.' : 'Exam submitted successfully.',
+      submission_id: ins.rows[0].id,
+      submitted_at: ins.rows[0].submitted_at,
+      auto_submitted: auto || timedOut,
+    });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    next(error);
+  } finally { client.release(); }
+}
+
+export const submitStudentExamTake = async (req, res, next) => {
+  return finalizeStudentExam(req, res, next);
+};
 
 export const submitStudentExam = async (req, res, next) => {
   const client = await pool.connect()
@@ -855,10 +1496,10 @@ export const markSubmission = async (req, res, next) => {
 
     const update = await client.query(
       `UPDATE exam_submissions
-       SET status = 'marked', feedback_text = $1, graded_by = $2, graded_at = NOW()
-       WHERE id = $3 AND exam_id = $4
+       SET status = 'marked', score = $1, feedback_text = $2, graded_by = $3, graded_at = NOW()
+       WHERE id = $4 AND exam_id = $5
        RETURNING *`,
-      [feedback || null, gradedBy, submissionId, examId]
+      [numericScore, feedback || null, gradedBy, submissionId, examId]
     )
     if (!update.rows.length) throw httpError(404, 'Submission not found')
 

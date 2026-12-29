@@ -192,7 +192,7 @@ export const sendAssignmentEmail = async ({ to, studentName, courseTitle, assign
   return sendRawEmail({ to, subject: `New Assignment: ${assignmentTitle}`, html: `<p>Dear ${studentName}, new assignment in ${courseTitle}: ${assignmentTitle}. Due: ${dueDate}</p>` })
 }
 
-export const sendExamEmail = async ({ to, studentName, courseTitle, examTitle, dueDate, questions, examType, quizUrl, accessCode }) => {
+export const sendExamEmail = async ({ to, studentName, courseTitle, examTitle, dueDate, openAt, closeAt, questions, examType, quizUrl, accessCode }) => {
   const escapeHtml = (value) =>
     String(value ?? '')
       .replace(/&/g, '&amp;')
@@ -200,12 +200,19 @@ export const sendExamEmail = async ({ to, studentName, courseTitle, examTitle, d
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
 
-  const dueLine = dueDate ? `<p style="margin:6px 0 0;color:#64748b">Please complete this by <strong>${escapeHtml(dueDate)}</strong>.</p>` : ''
+  const fmtWhen = (value) => {
+    const d = new Date(value)
+    return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })
+  }
+  const dueLine = dueDate && !closeAt ? `<p style="margin:6px 0 0;color:#64748b">Please complete this by <strong>${escapeHtml(fmtWhen(dueDate))}</strong>.</p>` : ''
+  const windowLine = openAt || closeAt
+    ? `<p style="margin:6px 0 0;color:#64748b">Available ${openAt ? `from <strong>${escapeHtml(fmtWhen(openAt))}</strong>` : '<strong>now</strong>'}${closeAt ? ` until <strong>${escapeHtml(fmtWhen(closeAt))}</strong>` : ''}.</p>`
+    : ''
 
-  const isMcq = examType === 'mcq'
+  const isLinkExam = examType === 'mcq' || examType === 'essay'
 
   let bodyHtml
-  if (isMcq) {
+  if (isLinkExam) {
     const link = escapeHtml(quizUrl || '')
     const code = escapeHtml(accessCode || '')
     const codeBox = code
@@ -214,11 +221,13 @@ export const sendExamEmail = async ({ to, studentName, courseTitle, examTitle, d
            <p style="margin:4px 0 0;font-size:24px;letter-spacing:3px;font-weight:bold;color:#155e75">${code}</p>
          </div>`
       : ''
+    const kind = examType === 'essay' ? 'essay' : 'MCQ'
     bodyHtml = `
-      <p style="color:#334155;margin:0 0 16px">Your online MCQ exam is ready. Open the quiz link below and enter your Access ID to unlock the questions. Submit once — your score is stored and will be emailed when the lecturer releases results.</p>
-      <a href="${link}" style="display:inline-block;background:#0891b2;color:#ffffff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px">Open Quiz</a>
+      <p style="color:#334155;margin:0 0 16px">Your online ${kind} exam is ready. Open the exam link below and enter your Access ID to confirm your identity and unlock the questions. Your answers auto-save, and if you close the page or lose network you can sign back in with the same Access ID to continue before the timer ends. You can submit once.</p>
+      <a href="${link}" style="display:inline-block;background:#0891b2;color:#ffffff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px">Open Exam</a>
       ${codeBox}
-      ${dueLine}`
+      ${dueLine}
+      ${windowLine}`
   } else {
     const questionList = (questions || [])
       .map(
@@ -231,7 +240,8 @@ export const sendExamEmail = async ({ to, studentName, courseTitle, examTitle, d
     bodyHtml = `
       <p style="color:#334155;margin:0 0 16px">Your exam paper is listed below. Answer each question and submit your responses.</p>
       <ol style="color:#0f172a;padding-left:20px;margin:0 0 16px">${questionList}</ol>
-      ${dueLine}`
+      ${dueLine}
+      ${windowLine}`
   }
 
   const html = `
